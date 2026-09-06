@@ -12,19 +12,46 @@ from .. import gtkcompat  # noqa: F401
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
 CSS = b"""
-.clicky-panel { background-color: #14141b; border-radius: 14px; font-family: -apple-system, BlinkMacSystemFont, "SF Pro", "San Francisco", "Helvetica Neue", Helvetica, Arial, sans-serif; }
-.clicky-title { color: #f2f2f7; font-weight: 700; font-size: 13px; }
-.clicky-sub   { color: #8b8b9e; font-size: 11px; }
-.clicky-you   { color: #b9b9c8; }
-.clicky-them  { color: #f2f2f7; }
-.clicky-err   { color: #ff8a8a; }
-.clicky-note  { color: #8b8b9e; font-style: italic; }
-.clicky-entry { background-color: #1e1e29; color: #f2f2f7; border-radius: 10px;
-                border: 1px solid #2c2c3b; padding: 8px 10px; caret-color: #fff; }
-.clicky-btn   { background-image: none; background-color: rgba(36, 36, 49, 0.55);
-                color: #d8d8e4; border: 1px solid #2c2c3b; border-radius: 9px;
-                padding: 4px 10px; font-size: 11px; }
-.clicky-btn:hover { background-color: #2e2e40; }
+.clicky-panel {
+    background-image: linear-gradient(160deg,
+        rgba(255, 255, 255, 0.10) 0%,
+        rgba(255, 255, 255, 0.03) 35%,
+        rgba(20, 20, 30, 0.62) 100%);
+    background-color: rgba(22, 22, 32, 0.55);
+    border-radius: 18px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro", "San Francisco", "Helvetica Neue", Helvetica, Arial, sans-serif;
+}
+.clicky-title { color: #f5f5fa; font-weight: 700; font-size: 13px; }
+.clicky-sub   { color: #c2c2d4; font-size: 11px; }
+.clicky-you   { color: #cfd0e0; }
+.clicky-them  { color: #f5f5fa; }
+.clicky-err   { color: #ff9a9a; }
+.clicky-note  { color: #c2c2d4; font-style: italic; }
+.clicky-entry {
+    background-image: linear-gradient(160deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.02));
+    background-color: rgba(255, 255, 255, 0.06);
+    color: #f5f5fa;
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    padding: 8px 10px;
+    caret-color: #fff;
+}
+.clicky-btn {
+    background-image: linear-gradient(160deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.04));
+    background-color: rgba(255, 255, 255, 0.06);
+    color: #e6e6f0;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 10px;
+    padding: 4px 10px;
+    font-size: 11px;
+}
+.clicky-btn:hover {
+    background-image: linear-gradient(160deg, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0.06));
+    background-color: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.28);
+}
 """
 
 
@@ -77,10 +104,10 @@ class ChatPanel(Gtk.Window):
         self.log.get_style_context().add_class("clicky-panel")
         buffer = self.log.get_buffer()
         self._tags = {
-            "you": buffer.create_tag("you", foreground="#8ab4ff", weight=Pango.Weight.BOLD),
-            "them": buffer.create_tag("them", foreground="#f2f2f7"),
-            "note": buffer.create_tag("note", foreground="#8b8b9e", style=Pango.Style.ITALIC),
-            "err": buffer.create_tag("err", foreground="#ff8a8a"),
+            "you": buffer.create_tag("you", foreground="#9dc4ff", weight=Pango.Weight.BOLD),
+            "them": buffer.create_tag("them", foreground="#f5f5fa"),
+            "note": buffer.create_tag("note", foreground="#c2c2d4", style=Pango.Style.ITALIC),
+            "err": buffer.create_tag("err", foreground="#ff9a9a"),
         }
 
         scroller = Gtk.ScrolledWindow()

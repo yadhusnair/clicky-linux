@@ -15,6 +15,7 @@ Every request except /health must carry the token from
 
 from __future__ import annotations
 
+import hmac
 import json
 import queue
 import threading
@@ -85,7 +86,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not supplied:
             from urllib.parse import parse_qs, urlparse
             supplied = (parse_qs(urlparse(self.path).query).get("token") or [""])[0]
-        return supplied == self.token
+        return hmac.compare_digest(supplied, self.token)
 
     def _body(self) -> dict:
         try:

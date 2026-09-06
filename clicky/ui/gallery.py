@@ -11,6 +11,8 @@ from pathlib import Path
 from .. import gtkcompat  # noqa: F401
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
 
+from ..config import CACHE_HOME
+
 
 class Gallery(Gtk.Window):
     def __init__(self, cfg):
@@ -56,8 +58,25 @@ class Gallery(Gtk.Window):
         self.connect("key-press-event", self._on_key)
         self.connect("delete-event", lambda *_a: (self.hide(), True)[1])
 
+    def _allowed_roots(self) -> list[Path]:
+        roots = [CACHE_HOME.resolve()]
+        workdir = self.cfg.get("backend.workdir")
+        if workdir:
+            roots.append(Path(workdir).expanduser().resolve())
+        return roots
+
     def show_images(self, paths: list[str]) -> None:
-        usable = [p for p in paths if Path(p).expanduser().is_file()]
+        roots = self._allowed_roots()
+        usable = []
+        for raw in paths:
+            try:
+                resolved = Path(raw).expanduser().resolve()
+            except OSError:
+                continue
+            if not resolved.is_file():
+                continue
+            if any(resolved == root or root in resolved.parents for root in roots):
+                usable.append(str(resolved))
         if not usable:
             return
         GLib.idle_add(self._show_now, usable)
