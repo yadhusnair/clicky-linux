@@ -55,6 +55,10 @@ class TextToSpeech:
             return "piper"
         if os.environ.get(self.cfg.get("voice.tts.elevenlabs.api_key_env") or "ELEVENLABS_API_KEY"):
             return "elevenlabs"
+        if os.environ.get(self.cfg.get("voice.tts.openai.api_key_env") or "OPENAI_API_KEY"):
+            return "openai-compatible"
+        if shutil.which("edge-tts"):
+            return "edge-tts"
         if shutil.which("espeak-ng") or shutil.which("espeak"):
             return "espeak-ng"
         if shutil.which("spd-say"):
@@ -67,6 +71,8 @@ class TextToSpeech:
             return f"piper ({Path(self._piper_model() or '?').stem})"
         if provider == "elevenlabs":
             return f"elevenlabs ({self.cfg.get('voice.tts.elevenlabs.model_id')})"
+        if provider == "edge-tts":
+            return f"edge-tts ({self.cfg.get('voice.tts.edge_tts.voice', 'en-US-AriaNeural')})"
         if provider == "none":
             return "silent"
         return provider
@@ -170,6 +176,10 @@ class TextToSpeech:
                 self._piper(text, generation)
             elif provider == "elevenlabs":
                 self._elevenlabs(text, generation)
+            elif provider == "openai-compatible":
+                self._openai(text, generation)
+            elif provider == "edge-tts":
+                self._edge_tts(text, generation)
             elif provider == "espeak-ng":
                 self._espeak(text, generation)
             elif provider == "spd-say":
@@ -224,6 +234,57 @@ class TextToSpeech:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(audio)
         self._play(out, generation)
+
+    def _openai(self, text: str, generation: int = 0) -> None:
+        settings = self.cfg.get("voice.tts.openai", {}) or {}
+        key = os.environ.get(settings.get("api_key_env") or "OPENAI_API_KEY")
+        if not key:
+            print("clicky: OPENAI_API_KEY is not set, staying silent")
+            return
+        
+        base_url = settings.get("api_base", "https://api.openai.com/v1")
+        url = base_url.rstrip("/") + "/audio/speech"
+        
+        body = json.dumps({
+            "model": settings.get("model", "tts-1"),
+            "input": text,
+            "voice": settings.get("voice", "alloy"),
+            "response_format": settings.get("response_format", "mp3")
+        }).encode()
+        
+        request = urllib.request.Request(url, data=body, method="POST")
+        request.add_header("Authorization", f"Bearer {key}")
+        request.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(request, timeout=45) as response:
+                audio = response.read()
+        except urllib.error.HTTPError as exc:
+            print(f"clicky: OpenAI HTTP {exc.code}: {exc.read()[:160]!r}")
+            return
+        except urllib.error.URLError as exc:
+            print(f"clicky: OpenAI unreachable: {exc.reason}")
+            return
+            
+        suffix = f".{settings.get('response_format', 'mp3')}"
+        out = CACHE_HOME / "audio" / f"say-{int(time.time() * 1000)}{suffix}"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(audio)
+        self._play(out, generation)
+
+    def _edge_tts(self, text: str, generation: int = 0) -> None:
+        binary = shutil.which("edge-tts")
+        if not binary:
+            return
+        settings = self.cfg.get("voice.tts.edge_tts", {}) or {}
+        voice = settings.get("voice", "en-US-AriaNeural")
+        rate = settings.get("rate", "+0%")
+        out = CACHE_HOME / "audio" / f"say-{int(time.time() * 1000)}.mp3"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        
+        self._run([binary, "--voice", voice, "--rate", rate, "--text", text, "--write-media", str(out)], generation)
+        
+        if out.exists():
+            self._play(out, generation)
 
     # ---------------------------------------------------------------- helpers
 

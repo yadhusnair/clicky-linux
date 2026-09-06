@@ -49,6 +49,7 @@ DEFAULTS: dict[str, Any] = {
         "talk": "super+grave",          # hold to talk (push-to-talk)
         "ask": "super+space",           # open the text prompt box
         "agent": "super+shift+grave",   # one-shot agent task
+        "menu": "super+shift+m",        # open Clicky's menu at the pointer
         "dismiss": "super+Escape",   # a bare Escape grab would steal it from every app
     },
     "capture": {
@@ -84,6 +85,17 @@ DEFAULTS: dict[str, Any] = {
                 "model_id": "eleven_turbo_v2_5",
                 "output_format": "mp3_44100_128",
             },
+            "openai": {
+                "api_key_env": "OPENAI_API_KEY",
+                "api_base": "https://api.openai.com/v1",
+                "model": "tts-1",
+                "voice": "alloy",
+                "response_format": "mp3",
+            },
+            "edge_tts": {
+                "voice": "en-US-AriaNeural",
+                "rate": "+0%",
+            },
         },
         "record": {
             "backend": "auto",          # auto | ffmpeg | arecord | parec
@@ -101,8 +113,8 @@ DEFAULTS: dict[str, Any] = {
         "path": "",                     # "" means ~/.local/state/clicky/memory.md
     },
     "ui": {
-        "buddy_size": 76,
-        "buddy_position": [40, 120],    # x, y from the top-left of the screen
+        "companion_size": 30,           # ghost-arrow scale, in pixels
+        "companion_offset": [16, 20],   # x, y the ghost arrow trails behind the real cursor
         "accent": "#7c5cff",
         "overlay_ttl_sec": 12,
         "chat_width": 460,

@@ -15,6 +15,7 @@
     "talk": "super+grave",
     "ask": "super+space",
     "agent": "super+shift+grave",
+    "menu": "super+shift+m",
     "dismiss": "super+Escape"
   },
   "capture": {
@@ -57,10 +58,10 @@
     }
   },
   "ui": {
-    "buddy_size": 76,
-    "buddy_position": [
-      40,
-      120
+    "companion_size": 30,
+    "companion_offset": [
+      16,
+      20
     ],
     "accent": "#7c5cff",
     "overlay_ttl_sec": 12,

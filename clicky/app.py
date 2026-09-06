@@ -26,7 +26,7 @@ from .mainloop import run_on_main
 from .protocol import (AGENT_SYSTEM_PROMPT, MarkerStream, TALK_SYSTEM_PROMPT,
                        parse_reply, spoken_form)
 from .speech import SentenceSpeaker
-from .ui.buddy import Buddy, build_menu
+from .ui.buddy import Buddy, build_popup
 from .ui.chat import ChatPanel, install_css
 from .ui.gallery import Gallery
 from .ui.hotkey import HotkeyManager
@@ -430,7 +430,7 @@ class ClickyApp:
                 x, y = self._normalised_to_screen(cursor["x"], cursor["y"])
             else:
                 x, y = int(cursor["x"]), int(cursor["y"])
-            items.append({"kind": "point", "x": x, "y": y,
+            items.append({"kind": cursor.get("kind", "point"), "x": x, "y": y, "dx": cursor.get("dx", 0), "dy": cursor.get("dy", 0),
                           "label": cursor.get("label", ""),
                           "accent": cursor.get("accent", "")})
         action = self.overlay.show_items if replace else self.overlay.add_items
@@ -441,6 +441,22 @@ class ClickyApp:
             return self._last_shot.to_screen(x, y)
         bx, by, bw, bh = screen_mod.full_screen_geometry()
         return int(bx + x * bw), int(by + y * bh)
+
+    def bridge_click(self, x: float, y: float, normalized: bool = False) -> None:
+        if normalized:
+            px, py = self._normalised_to_screen(x, y)
+        else:
+            px, py = int(x), int(y)
+        self.overlay.add_items([{"kind": "click", "x": px, "y": py}], ttl=1.5)
+
+    def bridge_drag(self, x1: float, y1: float, x2: float, y2: float, normalized: bool = False) -> None:
+        if normalized:
+            px1, py1 = self._normalised_to_screen(x1, y1)
+            px2, py2 = self._normalised_to_screen(x2, y2)
+        else:
+            px1, py1 = int(x1), int(y1)
+            px2, py2 = int(x2), int(y2)
+        self.overlay.add_items([{"kind": "drag", "x": px1, "y": py1, "dx": px2, "dy": py2}], ttl=3.0)
 
     def bridge_clear(self) -> None:
         GLib.idle_add(self.overlay.clear)
@@ -490,8 +506,8 @@ class ClickyApp:
             (None, None),
             ("Quit", self.quit),
         ]
-        self._menu = build_menu(items)  # keep a reference so it is not collected
-        self._menu.popup_at_pointer(event)
+        self._menu = build_popup(items)  # keep a reference so it is not collected
+        self._menu.move(event.x_root, event.y_root); self._menu.show_all(); self._menu.present()
 
     # ------------------------------------------------------------------- exit
 

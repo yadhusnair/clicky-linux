@@ -215,7 +215,7 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 cursors.append({
                     "x": float(entry["x"]), "y": float(entry["y"]),
-                    "label": str(entry.get("caption") or entry.get("label") or ""),
+                    "label": str(entry.get("caption") or entry.get("label") or ""), "kind": entry.get("kind", "point"), "dx": entry.get("dx", 0), "dy": entry.get("dy", 0),
                     "accent": str(entry.get("accentHex") or entry.get("accent") or ""),
                 })
             except (TypeError, ValueError):
@@ -287,8 +287,10 @@ class _Handler(BaseHTTPRequestHandler):
         return self._reply(200, body)
 
     def _route_control_click(self, app, payload: dict):
-        return self._control(app, app.control.click,
-                             _maybe_int(payload.get("x")), _maybe_int(payload.get("y")),
+        x, y = _maybe_int(payload.get("x")), _maybe_int(payload.get("y"))
+        if x is not None and y is not None:
+            app.bridge_click(x, y)
+        return self._control(app, app.control.click, x, y,
                              str(payload.get("button") or "left"),
                              int(payload.get("count") or 1))
 

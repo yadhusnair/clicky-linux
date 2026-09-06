@@ -219,13 +219,15 @@ class Overlay(Gtk.Window):
             entry = ease_out(age / FLY_SECONDS)
             pulse = 0.5 + 0.5 * math.sin(age * 4.0)
             alpha = fade * min(1.0, age / 0.12)
-            if item["kind"] == "point":
-                self._draw_pointer(ctx, item["x"] - ox, item["y"] - oy, item,
-                                   alpha, pulse, entry)
+            kind = item.get("kind", "point")
+            if kind == "point":
+                self._draw_pointer(ctx, item["x"] - ox, item["y"] - oy, item, alpha, pulse, entry)
+            elif kind == "click":
+                self._draw_click(ctx, item["x"] - ox, item["y"] - oy, age)
+            elif kind == "drag":
+                self._draw_drag(ctx, item["x"] - ox, item["y"] - oy, item.get("dx", 0) - ox, item.get("dy", 0) - oy, age)
             else:
-                self._draw_box(ctx, item["x"] - ox, item["y"] - oy,
-                               item.get("w", 0), item.get("h", 0), item,
-                               alpha, pulse, entry)
+                self._draw_box(ctx, item["x"] - ox, item["y"] - oy, item.get("w", 0), item.get("h", 0), item, alpha, pulse, entry)
         return False
 
     def _fade(self, elapsed: float) -> float:
@@ -261,29 +263,24 @@ class Overlay(Gtk.Window):
             ctx.arc(x, y, 4.0, 0, math.tau)
             ctx.fill()
 
-        ctx.set_source_rgba(0, 0, 0, alpha * 0.45)
-        ctx.set_line_width(7.0)
+        # Apple Pencil style thick red marker stroke (no arrow head)
+        red, green, blue = 1.0, 0.2, 0.3  # Override to bright red from the video
+        
+        ctx.set_source_rgba(red, green, blue, alpha * 0.8)
+        ctx.set_line_width(8.0)
         ctx.set_line_cap(cairo.LINE_CAP_ROUND)
-        ctx.move_to(tail_x + 1, tail_y + 1)
-        ctx.line_to(tip_x + 1, tip_y + 1)
-        ctx.stroke()
-
-        ctx.set_source_rgba(red, green, blue, alpha)
-        ctx.set_line_width(4.5)
+        ctx.set_line_join(cairo.LINE_JOIN_ROUND)
+        
         ctx.move_to(tail_x, tail_y)
-        ctx.line_to(tip_x, tip_y)
+        
+        # Elegant bezier curve from tail to tip
+        cx1 = tail_x + (tip_x - tail_x) * 0.3
+        cy1 = tail_y
+        cx2 = tip_x
+        cy2 = tail_y + (tip_y - tail_y) * 0.7
+        ctx.curve_to(cx1, cy1, cx2, cy2, tip_x, tip_y)
         ctx.stroke()
-
-        angle = math.atan2(tip_y - tail_y, tip_x - tail_x)
-        head = 15.0
-        ctx.move_to(tip_x, tip_y)
-        ctx.line_to(tip_x - head * math.cos(angle - 0.42),
-                    tip_y - head * math.sin(angle - 0.42))
-        ctx.line_to(tip_x - head * math.cos(angle + 0.42),
-                    tip_y - head * math.sin(angle + 0.42))
-        ctx.close_path()
-        ctx.fill()
-
+        
         if label:
             self._draw_label(ctx, tail_x - 6, tail_y - 30, label, alpha)
 
@@ -295,18 +292,31 @@ class Overlay(Gtk.Window):
         width, height = width * scale, height * scale
         x, y = cx - width / 2.0, cy - height / 2.0
 
-        self._rounded_rect(ctx, x, y, width, height, 10.0)
-        ctx.set_source_rgba(red, green, blue, alpha * 0.14 * entry)
+        radius = 20.0
+        
+        # Outer soft glow
+        ctx.set_source_rgba(red, green, blue, alpha * 0.1 * pulse)
+        self._rounded_rect(ctx, x - 4, y - 4, width + 8, height + 8, radius + 4)
         ctx.fill()
-        self._rounded_rect(ctx, x, y, width, height, 10.0)
-        ctx.set_source_rgba(red, green, blue, alpha * (0.7 + 0.3 * pulse))
-        ctx.set_line_width(3.0)
+        
+        self._rounded_rect(ctx, x, y, width, height, radius)
+        ctx.set_source_rgba(red, green, blue, alpha * 0.08 * entry)
+        ctx.fill()
+        
+        self._rounded_rect(ctx, x, y, width, height, radius)
+        ctx.set_source_rgba(red, green, blue, alpha * (0.8 + 0.2 * pulse))
+        ctx.set_line_width(3.5)
+        ctx.stroke()
+        
+        self._rounded_rect(ctx, x, y, width, height, radius)
+        ctx.set_source_rgba(1, 1, 1, alpha * 0.3)
+        ctx.set_line_width(1.0)
         ctx.stroke()
         if item.get("label"):
             self._draw_label(ctx, x, y - 30, item["label"], alpha)
 
     def _draw_label(self, ctx, x, y, text, alpha) -> None:
-        ctx.select_font_face("Cantarell", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        ctx.select_font_face("SF Pro Display", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
         ctx.set_font_size(15)
         extents = ctx.text_extents(text)
         pad_x, pad_y = 11, 7
@@ -317,9 +327,11 @@ class Overlay(Gtk.Window):
         x = min(max(4.0, x), max(4.0, allocation.width - box_w - 4))
         y = min(max(4.0, y), max(4.0, allocation.height - box_h - 4))
 
-        self._rounded_rect(ctx, x, y, box_w, box_h, 8)
-        ctx.set_source_rgba(0.07, 0.07, 0.10, alpha * 0.92)
+        self._rounded_rect(ctx, x, y, box_w, box_h, 12)
+        # Bright red background to match the red marker line
+        ctx.set_source_rgba(1.0, 0.2, 0.3, alpha * 0.95)
         ctx.fill()
+        
         ctx.set_source_rgba(1, 1, 1, alpha)
         ctx.move_to(x + pad_x - extents.x_bearing, y + pad_y - extents.y_bearing)
         ctx.show_text(text)
@@ -333,3 +345,61 @@ class Overlay(Gtk.Window):
         ctx.arc(x + radius, y + height - radius, radius, math.pi / 2, math.pi)
         ctx.arc(x + radius, y + radius, radius, math.pi, 1.5 * math.pi)
         ctx.close_path()
+
+    def _draw_click(self, ctx, x, y, age: float) -> None:
+        # A quick expanding ripple for a mouse click (like the FL Studio video)
+        if age > 1.0:
+            return
+        
+        progress = age / 1.0
+        radius = 5.0 + progress * 40.0
+        alpha = 1.0 - progress
+        
+        ctx.save()
+        # Bright orange/yellow click ripple
+        ctx.set_source_rgba(1.0, 0.7, 0.1, alpha * 0.8)
+        ctx.set_line_width(4.0)
+        ctx.arc(x, y, radius, 0, math.tau)
+        ctx.stroke()
+        
+        ctx.set_source_rgba(1.0, 0.7, 0.1, alpha * 0.3)
+        ctx.arc(x, y, radius, 0, math.tau)
+        ctx.fill()
+        ctx.restore()
+
+    def _draw_drag(self, ctx, x1, y1, x2, y2, age: float) -> None:
+        # A dashed/solid orange arrow for drag animations
+        if age > 3.0:
+            return
+            
+        progress = min(1.0, age / 0.5)  # Animate the line drawing over 0.5s
+        fade = 1.0 if age < 2.5 else 1.0 - ((age - 2.5) / 0.5)
+        
+        dx = x2 - x1
+        dy = y2 - y1
+        curr_x = x1 + dx * progress
+        curr_y = y1 + dy * progress
+        
+        ctx.save()
+        # Orange glowing drag line
+        ctx.set_source_rgba(1.0, 0.5, 0.0, 0.8 * fade)
+        ctx.set_line_width(6.0)
+        ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+        ctx.move_to(x1, y1)
+        ctx.line_to(curr_x, curr_y)
+        ctx.stroke()
+        
+        # Arrowhead at the current position
+        if progress > 0.05:
+            angle = math.atan2(dy, dx)
+            head = 15.0
+            ctx.set_source_rgba(1.0, 0.5, 0.0, fade)
+            ctx.move_to(curr_x, curr_y)
+            ctx.line_to(curr_x - head * math.cos(angle - 0.4),
+                        curr_y - head * math.sin(angle - 0.4))
+            ctx.line_to(curr_x - head * math.cos(angle + 0.4),
+                        curr_y - head * math.sin(angle + 0.4))
+            ctx.close_path()
+            ctx.fill()
+            
+        ctx.restore()

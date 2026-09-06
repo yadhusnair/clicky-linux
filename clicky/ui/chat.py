@@ -12,7 +12,7 @@ from .. import gtkcompat  # noqa: F401
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
 CSS = b"""
-.clicky-panel { background-color: #14141b; border-radius: 14px; }
+.clicky-panel { background-color: #14141b; border-radius: 14px; font-family: -apple-system, BlinkMacSystemFont, "SF Pro", "San Francisco", "Helvetica Neue", Helvetica, Arial, sans-serif; }
 .clicky-title { color: #f2f2f7; font-weight: 700; font-size: 13px; }
 .clicky-sub   { color: #8b8b9e; font-size: 11px; }
 .clicky-you   { color: #b9b9c8; }
@@ -105,7 +105,8 @@ class ChatPanel(Gtk.Window):
         header.set_margin_end(10)
 
         titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        title = Gtk.Label(label="Clicky", xalign=0)
+        title = Gtk.Label(label="", xalign=0)
+        title.set_markup("<span foreground='#00dd77'>▶</span> Ask Gemini")
         title.get_style_context().add_class("clicky-title")
         self.subtitle = Gtk.Label(label="ready", xalign=0)
         self.subtitle.get_style_context().add_class("clicky-sub")
@@ -170,7 +171,14 @@ class ChatPanel(Gtk.Window):
     # ----------------------------------------------------------------- public
 
     def set_status(self, text: str) -> None:
-        GLib.idle_add(self.subtitle.set_text, text[:90])
+        def update():
+            t = text[:90]
+            if "thinking" in t or "running" in t or "transcribing" in t or "looking" in t or "working" in t or "using" in t:
+                # Add a pulsing/colored red dot for active/running state
+                self.subtitle.set_markup(f"<span foreground='#ff4444'>●</span> {t}")
+            else:
+                self.subtitle.set_markup(t)
+        GLib.idle_add(update)
 
     def append(self, speaker: str, text: str, kind: str = "them") -> None:
         GLib.idle_add(self._append_now, speaker, text, kind)

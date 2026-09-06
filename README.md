@@ -78,6 +78,7 @@ clicky                        # or: systemctl --user enable --now clicky
 | hold `Super`+`` ` `` | talk: record, transcribe, screenshot, answer, point |
 | hold `Super`+`Shift`+`` ` `` | agent mode: same, but it is allowed to act |
 | `Super`+`Space` | open the text box |
+| `Super`+`Shift`+`M` | open Clicky's menu (engine info, new conversation, quit) |
 | `Super`+`Esc` | erase the drawing and stop the voice |
 
 `Super`+`Space` is GNOME's input-source switcher by default. If you use more
@@ -85,8 +86,10 @@ than one keyboard layout, pick another combination in the config or clear
 GNOME's binding. Hotkeys are never grabbed without a modifier, so a bare `Esc`
 still belongs to whatever app you are in.
 
-Click the buddy bubble to open the chat panel. Drag it anywhere. Right-click it
-for the menu, which also shows which engine, ears and voice are in use.
+Clicky itself is a small ghost arrow that trails your real mouse cursor
+everywhere it goes, tinted by what it's doing (idle, listening, thinking,
+speaking, agent, error). It is click-through, so it never gets in the way --
+use the hotkeys above to open the chat panel or the menu.
 
 Saying "clicky agent, rename these files by date" from talk mode switches that
 one turn into agent mode, the same way the macOS app does.
@@ -154,7 +157,7 @@ curl -H "X-Clicky-Token: $TOKEN" \
     "bare": false                // true ignores your CLAUDE.md, hooks and plugins
   },
   "hotkeys": { "talk": "super+grave", "agent": "super+shift+grave",
-               "ask": "super+space", "dismiss": "super+Escape" },
+               "ask": "super+space", "menu": "super+shift+m", "dismiss": "super+Escape" },
   "capture": { "on_talk": true, "scale_max_px": 1600, "monitor": "focused" },
   "voice": {
     "stt": { "provider": "auto", "model": "base.en" },
@@ -235,7 +238,7 @@ clicky/
     claude_backend.py   one long-lived stream-json session
     agy_backend.py      per-turn process rejoining one conversation
   ui/
-    buddy.py        the floating bubble
+    buddy.py        the ghost-arrow companion that trails the real cursor
     overlay.py      the click-through drawing layer
     chat.py         the conversation panel
     gallery.py      the image viewer
