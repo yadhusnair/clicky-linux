@@ -94,7 +94,10 @@ class ClaudeBackend(Backend):
         if backend.get("effort"):
             argv += ["--effort", backend["effort"]]
         if backend.get("bare"):
-            argv.append("--bare")
+            # --bare forces ANTHROPIC_API_KEY/apiKeyHelper auth and never reads
+            # the OAuth/keychain login Clicky relies on. --safe-mode drops the
+            # same CLAUDE.md/hooks/plugins/MCP weight while leaving auth alone.
+            argv.append("--safe-mode")
         for extra_dir in backend.get("add_dirs") or []:
             argv += ["--add-dir", extra_dir]
         argv += list(backend.get("extra_args") or [])
