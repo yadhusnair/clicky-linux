@@ -26,7 +26,7 @@ from .mainloop import run_on_main
 from .protocol import (AGENT_SYSTEM_PROMPT, MarkerStream, TALK_SYSTEM_PROMPT,
                        parse_reply, spoken_form)
 from .speech import SentenceSpeaker
-from .ui.buddy import Buddy, build_popup
+from .ui.buddy import Buddy, build_popup, build_ask_dialog
 from .ui.chat import ChatPanel, install_css
 from .ui.gallery import Gallery
 from .ui.hotkey import HotkeyManager
@@ -52,12 +52,13 @@ class ClickyApp:
                                      self._system_prompt("agent"))
         self.recorder = Recorder(cfg)
         self.stt = SpeechToText(cfg)
-        self.tts = TextToSpeech(cfg)
+        self.tts = TextToSpeech(cfg, lambda text: GLib.idle_add(self.buddy.set_speech, text))
 
         self.overlay = Overlay(cfg.get("ui.accent", "#7c5cff"))
         self.gallery = Gallery(cfg)
         self.chat = ChatPanel(cfg, self._submit_typed, self.stop_current, self.reset_conversation)
-        self.buddy = Buddy(cfg, self._on_buddy_click, self._on_buddy_menu)
+        self.ask_dialog = build_ask_dialog(self._submit_typed)
+        self.buddy = Buddy(cfg)
 
         self.hotkeys = HotkeyManager()
         self.bridge = Bridge(self, cfg)
@@ -66,7 +67,7 @@ class ClickyApp:
         self._last_shot: screen_mod.Shot | None = None
         self._busy = False
         self._notes: list[str] = []
-        self._menu = None
+        self._menu: Gtk.Window | None = None  # built lazily, reused after that
 
     # ------------------------------------------------------------------ prompts
 
@@ -114,6 +115,7 @@ class ClickyApp:
             ("agent", self._agent_press, self._agent_release),
             ("ask", lambda: GLib.idle_add(self._open_chat), None),
             ("dismiss", lambda: GLib.idle_add(self._dismiss), None),
+            ("menu", lambda: GLib.idle_add(self._trigger_menu), None),
         ]
         bound = []
         for name, press, release in plan:
@@ -215,10 +217,36 @@ class ClickyApp:
         self.tts.stop()
         self.backend.interrupt()
         self.overlay.clear()
+        self.buddy.resume_following()
         self._busy = False
         self.set_state("idle")
         self.chat.set_status("stopped")
         self.bridge.publish("stopped")
+
+
+    def cycle_engine(self) -> None:
+        from .backend.factory import available_engines, build_backend
+        engines = available_engines()
+        if len(engines) < 2:
+            return
+            
+        current = self.backend.name.lower()
+        try:
+            idx = engines.index(current)
+            next_engine = engines[(idx + 1) % len(engines)]
+        except ValueError:
+            next_engine = engines[0]
+            
+        self.backend.stop()
+        self.cfg.set("backend.engine", next_engine)
+        self.cfg.save()
+        self.backend = build_backend(self.cfg, self._system_prompt("talk"),
+                                     self._system_prompt("agent"))
+        self.backend.set_env(tools.agent_env(self.bridge.host, self.bridge.port, self.bridge.token) if self.bridge.server else {})
+        self.backend.start()
+        
+        # Notify the user
+        self._note(f"Switched engine to {next_engine}")
 
     def reset_conversation(self) -> None:
         self.stop_current()
@@ -312,7 +340,9 @@ class ClickyApp:
 
     def _converse(self, text: str, images: list[str], mode: str, shot):
         """Run one turn, drawing and speaking as the answer arrives."""
-        stream = MarkerStream()
+        active_shot = shot or self._last_shot
+        axis = (active_shot.width, active_shot.height) if active_shot else None
+        stream = MarkerStream(axis)
         speaker = SentenceSpeaker(
             self.tts,
             enabled=bool(self.cfg.get("voice.enabled", True)
@@ -326,10 +356,15 @@ class ClickyApp:
                 state["prose"] += chunk.prose
                 self.chat.append_stream(chunk.prose)
                 speaker.feed(chunk.prose)
+                pass
             if chunk.markers and (shot or self._last_shot):
                 state["drew"] = True
+                active_shot = shot or self._last_shot
                 GLib.idle_add(self.overlay.add_annotation, chunk.markers,
-                              shot or self._last_shot, chunk.ttl or 12.0)
+                              active_shot, chunk.ttl or 12.0)
+                for marker in chunk.markers:
+                    target = marker.to_screen(active_shot)
+                    GLib.idle_add(self.buddy.move_to, target["x"], target["y"])
                 if not self.buddy.state == "speaking":
                     self.set_state("speaking")
             if chunk.images:
@@ -363,10 +398,15 @@ class ClickyApp:
     def _finish_turn(self, reply, streamed: dict, shot, mode: str) -> None:
         prose = streamed["prose"].strip()
         if not prose:
-            prose, annotation = parse_reply(reply.text)
-            if annotation.markers and (shot or self._last_shot):
-                GLib.idle_add(self.overlay.show_annotation, annotation, shot or self._last_shot)
+            active_shot = shot or self._last_shot
+            axis = (active_shot.width, active_shot.height) if active_shot else None
+            prose, annotation = parse_reply(reply.text, axis)
+            if annotation.markers and active_shot:
+                GLib.idle_add(self.overlay.show_annotation, annotation, active_shot)
                 streamed["drew"] = True
+                for marker in annotation.markers:
+                    target = marker.to_screen(active_shot)
+                    GLib.idle_add(self.buddy.move_to, target["x"], target["y"])
             if annotation.images:
                 GLib.idle_add(self.gallery.show_images, annotation.images)
             if annotation.speak and not streamed["spoke"] and self.tts.available() \
@@ -381,10 +421,21 @@ class ClickyApp:
 
         if streamed["spoke"]:
             self.set_state("speaking")
-            self.tts.wait_until_quiet(timeout=180)
+            if self.tts.available() and self.cfg.get("voice.enabled", True):
+                self.tts.wait_until_quiet(timeout=180)
+            else:
+                # Wait for the typewriter animation to finish
+                import time
+                while self.buddy._display_speech != self.buddy._target_speech:
+                    time.sleep(0.1)
+                # Give the user time to read it (2s + 0.05s per character)
+                time.sleep(2.0 + len(self.buddy._target_speech) * 0.05)
+            GLib.idle_add(self.buddy.set_speech, "")
         if mode == "agent":
             sound.play("done", self.cfg.get("sounds.agent_done", ""),
                        enabled=self.cfg.get("sounds.enabled", True))
+        # Done showing whatever it pointed at -- go back to trailing the mouse.
+        GLib.idle_add(self.buddy.resume_following)
         self.set_state("idle")
 
     def _flash_error(self) -> None:
@@ -472,48 +523,93 @@ class ClickyApp:
 
     # ---------------------------------------------------------------- buddy UI
 
-    def _on_buddy_click(self) -> None:
-        if self.chat.get_visible():
-            self.chat.hide()
+    def _open_settings(self) -> None:
+        from .ui.settings import build_settings_window
+        if hasattr(self, '_settings_win') and self._settings_win:
+            self._settings_win.present()
         else:
-            self._open_chat()
+            self._settings_win = build_settings_window(self)
+            self._settings_win.connect("destroy", lambda w: setattr(self, '_settings_win', None))
 
     def _open_chat(self) -> bool:
-        self.chat.present_focused()
+        self.ask_dialog.show_near_pointer()
         return False
 
     def _dismiss(self) -> bool:
         self.overlay.clear()
         self.tts.stop()
         self.gallery.hide()
+        self.buddy.resume_following()
         return False
 
-    def _on_buddy_menu(self, event) -> None:
+    def _trigger_menu(self) -> None:
+        if self._menu and self._menu.get_visible():
+            self._menu.hide()
+            return
+
+        # Use GDK to get the pointer position — we are on the GTK main thread
+        # here (called via GLib.idle_add), so GDK is safe. Using
+        # control.pointer_position() opens a separate X11 display connection
+        # without any coordination with the hotkey thread and can deadlock.
+        try:
+            from gi.repository import Gdk
+            display = Gdk.Display.get_default()
+            seat = display.get_default_seat() if display else None
+            ptr = seat.get_pointer() if seat else None
+            if ptr:
+                _scr, px, py = ptr.get_position()
+            else:
+                px, py = 100, 100
+        except Exception:
+            px, py = 100, 100
+
+        self._on_buddy_menu(px, py)
+
+    def _on_buddy_menu(self, x: int, y: int) -> None:
         control_state = "on" if (self.control_allowed() and self.control.available()) else "off"
         items = [
             ("Ask…", lambda: GLib.idle_add(self._open_chat)),
             ("Look at my screen", lambda: self.ask_async(
-                "What am I looking at? Point at the most important thing.")),
+                "What am I looking at? Give me a brief summary.")),
             (None, None),
             ("Clear drawing", lambda: GLib.idle_add(self.overlay.clear)),
             ("Stop talking", self.tts.stop),
             ("New conversation", self.reset_conversation),
             (None, None),
-            (f"Engine: {self.backend.name}", lambda: None),
+            (f"Engine: {self.backend.name}", self.cycle_engine),
             (f"Ears: {self.stt.describe()}", lambda: None),
             (f"Voice: {self.tts.describe()}", lambda: None),
             (f"Desktop control: {control_state}", lambda: None),
             (None, None),
+            ("Settings", lambda: GLib.idle_add(self._open_settings)),
             ("Quit", self.quit),
         ]
-        self._menu = build_popup(items)  # keep a reference so it is not collected
-        self._menu.move(event.x_root, event.y_root); self._menu.show_all(); self._menu.present()
+
+        # Rebuild popup each time so labels (engine name, state) are current,
+        # but destroy the old one first so we never accumulate dead windows
+        # with live blur refresh timers behind them.
+        if self._menu is not None:
+            try:
+                self._menu.destroy()
+            except Exception:
+                pass
+        self._menu = build_popup(items)  # keep a reference so it is not GC'd
+
+        # Move then show via a fresh idle_add so that the window is fully
+        # realized before blur's refresh() fires — showing it inline here
+        # would call gdk_win.hide() before the GdkWindow exists, causing a crash.
+        def _show_menu() -> bool:
+            self._menu.move(x, y)
+            self._menu.show_all()
+            self._menu.present()
+            return False  # remove from idle queue
+
+        GLib.idle_add(_show_menu)
 
     # ------------------------------------------------------------------- exit
 
     def quit(self) -> None:
         try:
-            self.buddy.remember_position()
             self.cfg.save()
         except Exception:
             pass

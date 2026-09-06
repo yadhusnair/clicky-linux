@@ -57,8 +57,9 @@ class AgyBackend(Backend):
             argv += ["--conversation", self.conversation_id]
         elif not self._first_turn:
             argv += ["--continue"]
-        if backend.get("model"):
-            argv += ["--model", backend["model"]]
+        model = backend.get(f"{mode}_model") or backend.get("model")
+        if model:
+            argv += ["--model", model]
         if backend.get("effort") in ("low", "medium", "high"):
             argv += ["--effort", backend["effort"]]
         # agy cannot prompt for permission in print mode, so an unapproved tool

@@ -34,7 +34,7 @@ COMPRESSED_PLAYERS = ("ffplay", "mpv", "mpg123", "paplay")
 
 
 class TextToSpeech:
-    def __init__(self, cfg):
+    def __init__(self, cfg, on_speak_start=None):
         self.cfg = cfg
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
@@ -43,6 +43,7 @@ class TextToSpeech:
         self._queue: "queue.Queue[str | None]" = queue.Queue()
         self._worker: threading.Thread | None = None
         self._generation = 0
+        self._on_speak_start = on_speak_start
         self.speaking = False
 
     # ------------------------------------------------------------- discovery
@@ -164,6 +165,8 @@ class TextToSpeech:
             with self._lock:
                 generation = self._generation
             self.speaking = True
+            if self._on_speak_start:
+                self._on_speak_start(text)
             try:
                 self._speak_now(text, generation)
             finally:

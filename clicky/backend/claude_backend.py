@@ -88,8 +88,9 @@ class ClaudeBackend(Backend):
             argv += ["--permission-mode", backend.get("permission_mode", "dontAsk")]
             if self.system_prompt:
                 argv += ["--append-system-prompt", self.system_prompt]
-        if backend.get("model"):
-            argv += ["--model", backend["model"]]
+        model = backend.get(f"{mode}_model") or backend.get("model")
+        if model:
+            argv += ["--model", model]
         if backend.get("effort"):
             argv += ["--effort", backend["effort"]]
         if backend.get("bare"):

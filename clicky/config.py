@@ -24,6 +24,8 @@ DEFAULTS: dict[str, Any] = {
         # memory). "agy" re-invokes the CLI per turn with --continue.
         "engine": "claude",
         "model": "",                    # "" = whatever the CLI defaults to
+        "talk_model": "",               # override model for 'talk'/'ask' hotkeys
+        "agent_model": "",              # override model for 'agent' hotkey
         "effort": "",                   # claude: low|medium|high|xhigh|max
         "permission_mode": "dontAsk",   # talk mode; agent mode overrides this
         "agent_permission_mode": "acceptEdits",
@@ -46,11 +48,11 @@ DEFAULTS: dict[str, Any] = {
     },
     "hotkeys": {
         # X11 keysym names, with modifiers: "ctrl", "alt", "shift", "super".
-        "talk": "super+grave",          # hold to talk (push-to-talk)
-        "ask": "super+space",           # open the text prompt box
-        "agent": "super+shift+grave",   # one-shot agent task
-        "menu": "super+shift+m",        # open Clicky's menu at the pointer
-        "dismiss": "super+Escape",   # a bare Escape grab would steal it from every app
+        "talk": "super+alt+grave",      # hold to talk (push-to-talk)
+        "ask": "super+alt+space",       # open the text prompt box
+        "agent": "super+alt+a",         # one-shot agent task
+        "menu": "super+alt+m",          # open Clicky's menu at the pointer
+        "dismiss": "super+alt+d",       # a bare Escape grab would steal it from every app
     },
     "capture": {
         "on_talk": True,                # attach a screenshot to every voice turn

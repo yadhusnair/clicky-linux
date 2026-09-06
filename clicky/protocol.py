@@ -41,15 +41,12 @@ shoulder.
 
 How to answer:
 - Under 40 spoken words. Conversational. No markdown, no lists, no headings.
-- Read the attached screenshot before answering. What is actually on screen \
-beats general advice every time.
-- Point at whatever you are talking about, in the same breath.
-- Never invent UI that is not in the screenshot. If you cannot find the thing, \
-say so and say where to look instead.
-- Answer, point, explain. Do not modify files or run commands in this mode.
+- Read the attached screenshot before answering. What is actually on screen beats general advice every time.
+- Point at things whenever you mention a specific UI element on the screen. It is always better to show than just tell.
+- Never invent UI that is not in the screenshot. If you cannot find the thing, say so and say where to look instead.
+- Answer and explain. Do not modify files or run commands in this mode.
 
-To draw on their screen, put markers inline, exactly where they belong in the \
-sentence:
+When you refer to things on screen, put markers inline exactly where they belong in the sentence:
 
     [POINT:x,y:short label]          an arrow with a caption
     [BOX:x,y,w,h:short label]        a highlight rectangle
@@ -73,7 +70,7 @@ something, not to explain it. Use your tools and finish the job.
 - Finish the whole task, then report what changed in under 40 spoken words.
 - Stop and ask if the task is destructive, ambiguous, or reaches outside the \
 working directory.
-- You may point at the screen with the same inline markers as talk mode:
+- Point at the screen to highlight relevant UI changes or where you worked, using inline markers:
   [POINT:x,y:label] and [BOX:x,y,w,h:label], coordinates as fractions 0 to 1.
 
 If desktop control is available you also have clicky-click, clicky-type, \
@@ -119,16 +116,23 @@ class Annotation:
 
 # --------------------------------------------------------------------- parsing
 
-def parse_reply(text: str) -> tuple[str, Annotation]:
-    """Split a finished agent reply into readable prose and drawing instructions."""
+def parse_reply(text: str, axis: tuple[float, float] | None = None) -> tuple[str, Annotation]:
+    """Split a finished agent reply into readable prose and drawing instructions.
+
+    `axis` is the (width, height) of the screenshot the reply was answering
+    about, used to convert a raw-pixel coordinate (the model sometimes answers
+    in pixels no matter what it's asked) back into a 0..1 fraction. Without it,
+    any out-of-range value collapses to 1.0 on that axis -- every such marker
+    landing in the bottom-right corner instead of where it was meant to point.
+    """
     annotation = Annotation()
     prose = text or ""
 
     for match in BLOCK_RE.finditer(prose):
-        _apply_block(match.group(1), annotation)
+        _apply_block(match.group(1), annotation, axis)
     prose = BLOCK_RE.sub("", prose)
 
-    prose, markers, images = extract_markers(prose)
+    prose, markers, images = extract_markers(prose, axis)
     annotation.markers.extend(markers)
     annotation.images.extend(images)
 
@@ -138,7 +142,7 @@ def parse_reply(text: str) -> tuple[str, Annotation]:
     return prose, annotation
 
 
-def extract_markers(text: str) -> tuple[str, list[Marker], list[str]]:
+def extract_markers(text: str, axis: tuple[float, float] | None = None) -> tuple[str, list[Marker], list[str]]:
     """Pull every inline marker out of a chunk of text."""
     markers: list[Marker] = []
     images: list[str] = []
@@ -151,14 +155,14 @@ def extract_markers(text: str) -> tuple[str, list[Marker], list[str]]:
                 images.append(body.strip("'\" "))
             return ""
         if kind == "CAPTION":
-            marker = _parse_point(body)
+            marker = _parse_point(body, axis)
             if marker:
                 markers.append(marker)
             return ""
         if kind == "POINT":
-            marker = _parse_point(body)
+            marker = _parse_point(body, axis)
         else:
-            marker = _parse_box(body)
+            marker = _parse_box(body, axis)
         if marker:
             markers.append(marker)
         return ""
@@ -189,10 +193,11 @@ class MarkerStream:
     than spoken; any other fenced block is passed through for display.
     """
 
-    def __init__(self):
+    def __init__(self, axis: tuple[float, float] | None = None):
         self._buffer = ""
         self._fence = None        # info string of the fence we are inside, or None
         self._fenced = ""
+        self._axis = axis         # (width, height) of the screenshot this reply answers about
 
     def feed(self, chunk: str) -> StreamChunk:
         self._buffer += chunk or ""
@@ -251,7 +256,7 @@ class MarkerStream:
     def _emit(self, text: str, out: "StreamChunk") -> None:
         if not text:
             return
-        clean, markers, images = extract_markers(text)
+        clean, markers, images = extract_markers(text, self._axis)
         out.prose += clean
         out.markers.extend(markers)
         out.images.extend(images)
@@ -260,7 +265,7 @@ class MarkerStream:
         info, body, self._fence, self._fenced = self._fence, self._fenced, None, ""
         if (info or "").startswith("clicky"):
             annotation = Annotation()
-            _apply_block(body, annotation)
+            _apply_block(body, annotation, self._axis)
             out.markers.extend(annotation.markers)
             out.images.extend(annotation.images)
             if annotation.speak:
@@ -294,25 +299,27 @@ def _fraction(value: float, axis_hint: float = 0.0) -> float:
     return max(0.0, min(1.0, value / axis_hint)) if axis_hint else 1.0
 
 
-def _parse_point(body: str) -> Marker | None:
+def _parse_point(body: str, axis: tuple[float, float] | None = None) -> Marker | None:
     values, label = _numbers(body)
     if len(values) < 2:
         return None
-    return Marker("point", _fraction(values[0]), _fraction(values[1]), label=label)
+    ax, ay = axis or (0.0, 0.0)
+    return Marker("point", _fraction(values[0], ax), _fraction(values[1], ay), label=label)
 
 
-def _parse_box(body: str) -> Marker | None:
+def _parse_box(body: str, axis: tuple[float, float] | None = None) -> Marker | None:
     values, label = _numbers(body)
     if len(values) < 4:
         return None
-    x, y = _fraction(values[0]), _fraction(values[1])
+    ax, ay = axis or (0.0, 0.0)
+    x, y = _fraction(values[0], ax), _fraction(values[1], ay)
     return Marker("box", x, y,
-                  min(1.0 - x, max(0.0, _fraction(values[2]))),
-                  min(1.0 - y, max(0.0, _fraction(values[3]))),
+                  min(1.0 - x, max(0.0, _fraction(values[2], ax))),
+                  min(1.0 - y, max(0.0, _fraction(values[3], ay))),
                   label=label)
 
 
-def _apply_block(raw: str, annotation: Annotation) -> None:
+def _apply_block(raw: str, annotation: Annotation, axis: tuple[float, float] | None = None) -> None:
     """Merge a trailing ```clicky JSON block into the annotation."""
     try:
         payload = json.loads(raw)
@@ -321,20 +328,21 @@ def _apply_block(raw: str, annotation: Annotation) -> None:
     if not isinstance(payload, dict):
         return
 
+    ax, ay = axis or (0.0, 0.0)
     annotation.speak = str(payload.get("speak") or annotation.speak)
     point = payload.get("point")
     if isinstance(point, dict) and "x" in point and "y" in point:
         annotation.markers.append(
-            Marker("point", _to_fraction(point.get("x")), _to_fraction(point.get("y")),
+            Marker("point", _to_fraction(point.get("x"), ax), _to_fraction(point.get("y"), ay),
                    label=str(point.get("label") or ""),
                    accent=str(point.get("accent") or point.get("accentHex") or "")))
     for box in payload.get("boxes") or []:
         if isinstance(box, dict) and {"x", "y", "w", "h"} <= set(box):
-            x, y = _to_fraction(box.get("x")), _to_fraction(box.get("y"))
+            x, y = _to_fraction(box.get("x"), ax), _to_fraction(box.get("y"), ay)
             annotation.markers.append(
                 Marker("box", x, y,
-                       min(1.0 - x, _to_fraction(box.get("w"))),
-                       min(1.0 - y, _to_fraction(box.get("h"))),
+                       min(1.0 - x, _to_fraction(box.get("w"), ax)),
+                       min(1.0 - y, _to_fraction(box.get("h"), ay)),
                        label=str(box.get("label") or ""),
                        accent=str(box.get("accent") or box.get("accentHex") or "")))
     for image in payload.get("images") or []:
@@ -346,9 +354,9 @@ def _apply_block(raw: str, annotation: Annotation) -> None:
         pass
 
 
-def _to_fraction(value: Any) -> float:
+def _to_fraction(value: Any, axis_hint: float = 0.0) -> float:
     try:
-        return _fraction(float(value))
+        return _fraction(float(value), axis_hint)
     except (TypeError, ValueError):
         return 0.0
 

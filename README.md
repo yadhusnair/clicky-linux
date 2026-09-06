@@ -12,7 +12,7 @@ Code](https://claude.com/claude-code) or `agy` CLI session that is already
 logged in on your machine, and the voice stack is open source and runs offline.
 
 ```
-   hold super+`  ─▶  microphone  ─▶  whisper.cpp  ─▶  "where do I turn off notifications?"
+   hold super+alt+`  ─▶  microphone  ─▶  whisper.cpp  ─▶  "where do I turn off notifications?"
                                                               │
    screenshot of the focused monitor  ────────────────────────┤
                                                               ▼
@@ -156,8 +156,8 @@ curl -H "X-Clicky-Token: $TOKEN" \
     "workdir": "/home/you/projects",   // where agent mode does its work
     "bare": false                // true ignores your CLAUDE.md, hooks and plugins
   },
-  "hotkeys": { "talk": "super+grave", "agent": "super+shift+grave",
-               "ask": "super+space", "menu": "super+shift+m", "dismiss": "super+Escape" },
+  "hotkeys": { "talk": "super+alt+grave", "agent": "super+alt+a",
+               "ask": "super+alt+space", "menu": "super+alt+m", "dismiss": "super+alt+d" },
   "capture": { "on_talk": true, "scale_max_px": 1600, "monitor": "focused" },
   "voice": {
     "stt": { "provider": "auto", "model": "base.en" },

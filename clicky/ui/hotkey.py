@@ -84,7 +84,7 @@ class XEvent(ctypes.Union):
 
 
 def parse_accelerator(spec: str) -> tuple[int, str]:
-    """Turn "super+shift+grave" into (modifier mask, keysym name)."""
+    """Turn "super+alt+grave" into (modifier mask, keysym name)."""
     mask = 0
     key = ""
     for part in str(spec).replace("<", "").replace(">", "").split("+"):

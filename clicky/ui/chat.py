@@ -11,46 +11,101 @@ from __future__ import annotations
 from .. import gtkcompat  # noqa: F401
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
+
 CSS = b"""
+/* -- Clicky UI ----------------------------------------------------------- */
+
+/* Chat panel: solid dark background */
 .clicky-panel {
-    background-image: linear-gradient(160deg,
-        rgba(255, 255, 255, 0.10) 0%,
-        rgba(255, 255, 255, 0.03) 35%,
-        rgba(20, 20, 30, 0.62) 100%);
-    background-color: rgba(22, 22, 32, 0.55);
-    border-radius: 18px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.10);
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro", "San Francisco", "Helvetica Neue", Helvetica, Arial, sans-serif;
+    background-color: #1c1c1e;
+    border-radius: 14px;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text",
+                 "Helvetica Neue", Arial, sans-serif;
+    font-size: 13px;
+    color: rgba(255, 255, 255, 0.88);
 }
-.clicky-title { color: #f5f5fa; font-weight: 700; font-size: 13px; }
-.clicky-sub   { color: #c2c2d4; font-size: 11px; }
-.clicky-you   { color: #cfd0e0; }
-.clicky-them  { color: #f5f5fa; }
-.clicky-err   { color: #ff9a9a; }
-.clicky-note  { color: #c2c2d4; font-style: italic; }
-.clicky-entry {
-    background-image: linear-gradient(160deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.02));
-    background-color: rgba(255, 255, 255, 0.06);
-    color: #f5f5fa;
-    border-radius: 12px;
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    padding: 8px 10px;
-    caret-color: #fff;
+
+/* Header title */
+.clicky-title {
+    color: rgba(255, 255, 255, 0.95);
+    font-weight: 600;
+    font-size: 13px;
+    letter-spacing: -0.2px;
 }
-.clicky-btn {
-    background-image: linear-gradient(160deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.04));
-    background-color: rgba(255, 255, 255, 0.06);
-    color: #e6e6f0;
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    border-radius: 10px;
-    padding: 4px 10px;
+
+/* Subtitle / status */
+.clicky-sub {
+    color: rgba(255, 255, 255, 0.38);
     font-size: 11px;
+    font-weight: 400;
+}
+
+/* Message text colours */
+.clicky-you  { color: rgba(255, 255, 255, 0.45); }
+.clicky-them { color: rgba(255, 255, 255, 0.92); }
+.clicky-err  { color: #ff6b6b; }
+.clicky-note { color: rgba(255, 255, 255, 0.30); font-style: italic; }
+
+/* Input field */
+.clicky-entry {
+    background-color: rgba(255, 255, 255, 0.07);
+    color: rgba(255, 255, 255, 0.90);
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    padding: 7px 12px;
+    caret-color: rgba(255, 255, 255, 0.9);
+    font-size: 13px;
+}
+.clicky-entry:focus {
+    background-color: rgba(255, 255, 255, 0.10);
+    border-color: rgba(100, 180, 255, 0.45);
+    box-shadow: 0 0 0 3px rgba(100, 180, 255, 0.16);
+}
+
+/* Header buttons: ghost style, no border */
+.clicky-btn {
+    background: transparent;
+    color: rgba(255, 255, 255, 0.45);
+    border: none;
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 12px;
+    font-weight: 400;
+    min-width: 0;
 }
 .clicky-btn:hover {
-    background-image: linear-gradient(160deg, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0.06));
-    background-color: rgba(255, 255, 255, 0.12);
-    border-color: rgba(255, 255, 255, 0.28);
+    background-color: rgba(255, 255, 255, 0.09);
+    color: rgba(255, 255, 255, 0.90);
+}
+.clicky-btn:active {
+    background-color: rgba(255, 255, 255, 0.05);
+}
+
+/* Menu popup: solid dark background */
+.clicky-menu {
+    background-color: #2c2c2e;
+    border-radius: 10px;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text",
+                 "Helvetica Neue", Arial, sans-serif;
+}
+
+/* Menu item buttons */
+.clicky-menu-item {
+    background: transparent;
+    color: rgba(255, 255, 255, 0.88);
+    border: none;
+    border-radius: 6px;
+    padding: 5px 14px;
+    font-size: 13px;
+    font-weight: 400;
+    min-width: 200px;
+}
+.clicky-menu-item:hover {
+    background-color: rgba(60, 120, 255, 0.80);
+    color: #ffffff;
+}
+.clicky-menu-item:active {
+    background-color: rgba(40, 100, 240, 0.90);
 }
 """
 
@@ -81,12 +136,6 @@ class ChatPanel(Gtk.Window):
         self.set_type_hint(Gdk.WindowTypeHint.UTILITY)
         self.set_default_size(int(cfg.get("ui.chat_width", 460)),
                               int(cfg.get("ui.chat_height", 520)))
-
-        screen = self.get_screen()
-        visual = screen.get_rgba_visual()
-        if visual:
-            self.set_visual(visual)
-        self.set_app_paintable(True)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         root.get_style_context().add_class("clicky-panel")
@@ -127,13 +176,41 @@ class ChatPanel(Gtk.Window):
     def _build_header(self) -> Gtk.Widget:
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         header.set_margin_top(12)
-        header.set_margin_bottom(6)
+        header.set_margin_bottom(8)
         header.set_margin_start(14)
         header.set_margin_end(10)
 
-        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        title = Gtk.Label(label="", xalign=0)
-        title.set_markup("<span foreground='#00dd77'>▶</span> Ask Gemini")
+        # Traffic light dots (macOS style) — just decorative circles via Gtk.DrawingArea
+        dots_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        dots_box.set_margin_end(8)
+        for color in (("#ff5f57", self.hide),   # red  → close
+                      ("#ffbd2e", None),          # yellow → unused
+                      ("#28c940", None)):         # green  → unused
+            hex_c, action = color
+            da = Gtk.DrawingArea()
+            da.set_size_request(12, 12)
+            r = int(hex_c[1:3], 16) / 255.0
+            g = int(hex_c[3:5], 16) / 255.0
+            b = int(hex_c[5:7], 16) / 255.0
+            def _make_draw(ri, gi, bi):
+                def _draw(w, ctx):
+                    ctx.set_source_rgb(ri, gi, bi)
+                    ctx.arc(6, 6, 5, 0, 6.2832)
+                    ctx.fill()
+                return _draw
+            da.connect("draw", _make_draw(r, g, b))
+            if action:
+                eb = Gtk.EventBox()
+                eb.add(da)
+                eb.connect("button-press-event", lambda _w, _e, fn=action: fn())
+                dots_box.pack_start(eb, False, False, 0)
+            else:
+                dots_box.pack_start(da, False, False, 0)
+        header.pack_start(dots_box, False, False, 0)
+
+        # Title + status
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        title = Gtk.Label(label="Clicky", xalign=0)
         title.get_style_context().add_class("clicky-title")
         self.subtitle = Gtk.Label(label="ready", xalign=0)
         self.subtitle.get_style_context().add_class("clicky-sub")
@@ -142,7 +219,8 @@ class ChatPanel(Gtk.Window):
         titles.pack_start(self.subtitle, False, False, 0)
         header.pack_start(titles, True, True, 0)
 
-        for label, handler in (("stop", self._stop), ("new", self._reset), ("hide", lambda *_a: self.hide())):
+        # Ghost action buttons on the right
+        for label, handler in (("new", self._reset), ("hide", lambda *_a: self.hide())):
             button = Gtk.Button(label=label)
             button.get_style_context().add_class("clicky-btn")
             button.set_relief(Gtk.ReliefStyle.NONE)
@@ -153,6 +231,7 @@ class ChatPanel(Gtk.Window):
         event_box.add(header)
         event_box.connect("button-press-event", self._begin_drag)
         return event_box
+
 
     def _build_input(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)

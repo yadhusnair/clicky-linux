@@ -17,7 +17,10 @@ import time
 import cairo
 
 from .. import gtkcompat  # noqa: F401
-from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+import gi
+gi.require_version('Pango', '1.0')
+gi.require_version('PangoCairo', '1.0')
+from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo  # noqa: E402
 
 from ..screen import full_screen_geometry
 from .shape import items_region
@@ -235,54 +238,31 @@ class Overlay(Gtk.Window):
         return max(0.0, min(1.0, remaining / 0.8))
 
     def _draw_pointer(self, ctx, x, y, item, alpha, pulse, entry) -> None:
-        red, green, blue = item["colour"]
         label = item.get("label") or ""
-
-        # The arrow starts up and to the left and flies in to the target.
-        reach = 74.0 + pulse * 6.0
-        travel = 150.0 * (1.0 - entry)
-        tip_x = x - 20.0 - travel
-        tip_y = y - 20.0 - travel
-        tail_x = x - reach - travel
-        tail_y = y - reach - travel
-
-        if entry > 0.55:
-            halo = (entry - 0.55) / 0.45
-            for index, base in enumerate((26.0, 40.0)):
-                radius = (base + pulse * 8.0) * halo
-                ctx.set_source_rgba(red, green, blue, alpha * halo * (0.32 - index * 0.14))
-                ctx.arc(x, y, radius, 0, math.tau)
-                ctx.fill()
-
-            ctx.set_source_rgba(red, green, blue, alpha * 0.95 * halo)
-            ctx.set_line_width(3.0)
-            ctx.arc(x, y, 16.0, 0, math.tau)
-            ctx.stroke()
-
-            ctx.set_source_rgba(1, 1, 1, alpha * halo)
-            ctx.arc(x, y, 4.0, 0, math.tau)
-            ctx.fill()
-
-        # Apple Pencil style thick red marker stroke (no arrow head)
-        red, green, blue = 1.0, 0.2, 0.3  # Override to bright red from the video
+        red, green, blue = 0.1, 0.5, 1.0 # Vibrant blue
         
-        ctx.set_source_rgba(red, green, blue, alpha * 0.8)
-        ctx.set_line_width(8.0)
-        ctx.set_line_cap(cairo.LINE_CAP_ROUND)
-        ctx.set_line_join(cairo.LINE_JOIN_ROUND)
+        # 1. Draw triangle pointing up-left at (x,y)
+        ctx.save()
+        ctx.translate(x, y)
         
-        ctx.move_to(tail_x, tail_y)
+        # Tip at (0,0). Pointing up-left (-45 degrees).
+        ctx.rotate(math.radians(-45))
         
-        # Elegant bezier curve from tail to tip
-        cx1 = tail_x + (tip_x - tail_x) * 0.3
-        cy1 = tail_y
-        cx2 = tip_x
-        cy2 = tail_y + (tip_y - tail_y) * 0.7
-        ctx.curve_to(cx1, cy1, cx2, cy2, tip_x, tip_y)
-        ctx.stroke()
+        # Scale with entry animation
+        scale_factor = 1.5 * entry
+        ctx.new_path()
+        ctx.move_to(0, 0)
+        ctx.line_to(-6 * scale_factor, 10.39 * scale_factor)
+        ctx.line_to(6 * scale_factor, 10.39 * scale_factor)
+        ctx.close_path()
+        
+        ctx.set_source_rgba(red, green, blue, alpha * 0.95)
+        ctx.fill_preserve()
+
+        ctx.restore()
         
         if label:
-            self._draw_label(ctx, tail_x - 6, tail_y - 30, label, alpha)
+            self._draw_label(ctx, x + 15 * entry, y, label, alpha, align_center_y=True)
 
     def _draw_box(self, ctx, x, y, width, height, item, alpha, pulse, entry) -> None:
         red, green, blue = item["colour"]
@@ -315,26 +295,48 @@ class Overlay(Gtk.Window):
         if item.get("label"):
             self._draw_label(ctx, x, y - 30, item["label"], alpha)
 
-    def _draw_label(self, ctx, x, y, text, alpha) -> None:
-        ctx.select_font_face("SF Pro Display", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        ctx.set_font_size(15)
-        extents = ctx.text_extents(text)
-        pad_x, pad_y = 11, 7
-        box_w = extents.width + pad_x * 2
-        box_h = extents.height + pad_y * 2
-
+    def _draw_label(self, ctx, x, y, text, alpha, align_center_y=False) -> None:
+        red, green, blue = 0.1, 0.5, 1.0
+        
+        ctx.save()
+        layout = PangoCairo.create_layout(ctx)
+        layout.set_text(text, -1)
+        layout.set_width(450 * Pango.SCALE)
+        layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+        font_desc = Pango.FontDescription("-apple-system, BlinkMacSystemFont, 'SF Pro', sans-serif 11")
+        layout.set_font_description(font_desc)
+        
+        w, h = layout.get_pixel_size()
+        
+        pad_x, pad_y = 10, 6
+        box_w = w + pad_x * 2
+        box_h = h + pad_y * 2
+        
+        if align_center_y:
+            y = y - box_h / 2.0
+            
         allocation = self.get_allocation()
         x = min(max(4.0, x), max(4.0, allocation.width - box_w - 4))
         y = min(max(4.0, y), max(4.0, allocation.height - box_h - 4))
-
-        self._rounded_rect(ctx, x, y, box_w, box_h, 12)
-        # Bright red background to match the red marker line
-        ctx.set_source_rgba(1.0, 0.2, 0.3, alpha * 0.95)
+        
+        # Draw blue bubble background
+        ctx.set_source_rgba(red, green, blue, alpha)
+        
+        # Rounded rectangle
+        radius = 8.0
+        ctx.new_path()
+        ctx.arc(x + radius, y + radius, radius, math.pi, 1.5 * math.pi)
+        ctx.arc(x + box_w - radius, y + radius, radius, 1.5 * math.pi, 0)
+        ctx.arc(x + box_w - radius, y + box_h - radius, radius, 0, 0.5 * math.pi)
+        ctx.arc(x + radius, y + box_h - radius, radius, 0.5 * math.pi, math.pi)
+        ctx.close_path()
         ctx.fill()
         
+        # Draw white text
         ctx.set_source_rgba(1, 1, 1, alpha)
-        ctx.move_to(x + pad_x - extents.x_bearing, y + pad_y - extents.y_bearing)
-        ctx.show_text(text)
+        ctx.move_to(x + pad_x, y + pad_y)
+        PangoCairo.show_layout(ctx, layout)
+        ctx.restore()
 
     @staticmethod
     def _rounded_rect(ctx, x, y, width, height, radius) -> None:
@@ -347,23 +349,27 @@ class Overlay(Gtk.Window):
         ctx.close_path()
 
     def _draw_click(self, ctx, x, y, age: float) -> None:
-        # A quick expanding ripple for a mouse click (like the FL Studio video)
-        if age > 1.0:
+        # A quick, elegant click pop
+        duration = 0.35
+        if age > duration:
             return
-        
-        progress = age / 1.0
-        radius = 5.0 + progress * 40.0
-        alpha = 1.0 - progress
+            
+        progress = age / duration
+        # Eased out radius: grows quickly then slows down
+        eased_out = progress * (2.0 - progress)
+        radius = 2.0 + eased_out * 12.0
+        alpha = 1.0 - (progress ** 1.5)
         
         ctx.save()
-        # Bright orange/yellow click ripple
-        ctx.set_source_rgba(1.0, 0.7, 0.1, alpha * 0.8)
-        ctx.set_line_width(4.0)
+        # Clean vibrant blue click ring
+        ctx.set_source_rgba(0.2, 0.6, 1.0, alpha)
+        ctx.set_line_width(2.5)
         ctx.arc(x, y, radius, 0, math.tau)
         ctx.stroke()
         
-        ctx.set_source_rgba(1.0, 0.7, 0.1, alpha * 0.3)
-        ctx.arc(x, y, radius, 0, math.tau)
+        # Solid center
+        ctx.set_source_rgba(1.0, 1.0, 1.0, alpha * 0.8)
+        ctx.arc(x, y, radius * 0.4, 0, math.tau)
         ctx.fill()
         ctx.restore()
 
