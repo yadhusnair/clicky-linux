@@ -239,8 +239,8 @@ class Overlay(Gtk.Window):
 
     def _draw_pointer(self, ctx, x, y, item, alpha, pulse, entry) -> None:
         label = item.get("label") or ""
-        red, green, blue = 0.1, 0.5, 1.0 # Vibrant blue
-        
+        red, green, blue = item.get("colour") or self.accent
+
         # 1. Draw triangle pointing up-left at (x,y)
         ctx.save()
         ctx.translate(x, y)
@@ -260,9 +260,10 @@ class Overlay(Gtk.Window):
         ctx.fill_preserve()
 
         ctx.restore()
-        
+
         if label:
-            self._draw_label(ctx, x + 15 * entry, y, label, alpha, align_center_y=True)
+            self._draw_label(ctx, x + 8 * entry, y, label, alpha, (red, green, blue),
+                              align_center_y=True)
 
     def _draw_box(self, ctx, x, y, width, height, item, alpha, pulse, entry) -> None:
         red, green, blue = item["colour"]
@@ -293,11 +294,11 @@ class Overlay(Gtk.Window):
         ctx.set_line_width(1.0)
         ctx.stroke()
         if item.get("label"):
-            self._draw_label(ctx, x, y - 30, item["label"], alpha)
+            self._draw_label(ctx, x, y - 30, item["label"], alpha, (red, green, blue))
 
-    def _draw_label(self, ctx, x, y, text, alpha, align_center_y=False) -> None:
-        red, green, blue = 0.1, 0.5, 1.0
-        
+    def _draw_label(self, ctx, x, y, text, alpha, colour, align_center_y=False) -> None:
+        red, green, blue = colour
+
         ctx.save()
         layout = PangoCairo.create_layout(ctx)
         layout.set_text(text, -1)
