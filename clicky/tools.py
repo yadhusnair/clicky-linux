@@ -156,6 +156,14 @@ SHIMS = {
         "flags": {},
         "usage": 'clicky-say "text"\n  Say a line out loud.',
     },
+    "clicky-spawn-agent": {
+        "route": "/agent/spawn",
+        "positional": [("task", "str", True)],
+        "flags": {},
+        "usage": 'clicky-spawn-agent "task description"\n'
+                 "  Delegate an independent subtask to a background agent (its own "
+                 "session, shown as a tile in the tray) and keep working on your own.",
+    },
 }
 
 

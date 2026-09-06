@@ -18,6 +18,7 @@ from . import gtkcompat  # noqa: F401
 from gi.repository import GLib, Gtk  # noqa: E402
 
 from . import __version__, memory, screen as screen_mod, sound, tools
+from .agents import AgentManager
 from .backend.factory import build_backend
 from .bridge import Bridge
 from .config import Config, ensure_dirs
@@ -31,12 +32,14 @@ from .ui.chat import ChatPanel, install_css
 from .ui.gallery import Gallery
 from .ui.hotkey import HotkeyManager
 from .ui.overlay import Overlay
+from .ui.tray import AgentTray
 from .voice.recorder import Recorder
 from .voice.stt import SpeechToText
 from .voice.tts import TextToSpeech
 
 AGENT_TRIGGER = re.compile(r"^\s*(hey\s+)?clicky[\s,]+agent\b[:,]?\s*", re.IGNORECASE)
 WAKE_PREFIX = re.compile(r"^\s*(hey\s+)?clicky[\s,]*", re.IGNORECASE)
+BG_TRIGGER = re.compile(r"^\s*/bg\s+", re.IGNORECASE)
 
 
 class ClickyApp:
@@ -59,6 +62,8 @@ class ClickyApp:
         self.chat = ChatPanel(cfg, self._submit_typed, self.stop_current, self.reset_conversation)
         self.ask_dialog = build_ask_dialog(self._submit_typed)
         self.buddy = Buddy(cfg)
+        self.agents = AgentManager(self)
+        self.agent_tray = AgentTray(self.agents)
 
         self.hotkeys = HotkeyManager()
         self.bridge = Bridge(self, cfg)
@@ -150,6 +155,7 @@ class ClickyApp:
             "tts": self.tts.describe(),
             "control": self.control_allowed() and self.control.available(),
             "hotkeys": self.cfg.get("hotkeys"),
+            "agents": len(self.agents.list_jobs()),
         }
 
     def _status_line(self) -> str:
@@ -206,6 +212,13 @@ class ClickyApp:
         self.set_state("agent" if mode == "agent" else "thinking")
 
     def _submit_typed(self, text: str) -> None:
+        if BG_TRIGGER.match(text):
+            task = BG_TRIGGER.sub("", text)
+            self.chat.append("you", f"/bg {task}", "you")
+            job = self.agents.spawn(task)
+            if job:
+                self.chat.append("", f"background agent {job.id} started", "note")
+            return
         mode = "talk"
         if AGENT_TRIGGER.match(text):
             mode = "agent"
@@ -457,7 +470,7 @@ class ClickyApp:
     def capture_screen(self, monitor=None):
         """Grab the screen with Clicky's own windows out of the way."""
         hide = [self.overlay]
-        for window in (self.buddy, self.chat, self.gallery):
+        for window in (self.buddy, self.chat, self.gallery, self.agent_tray):
             if window.get_visible():
                 hide.append(window)
         shot = run_on_main(

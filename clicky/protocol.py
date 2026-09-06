@@ -77,6 +77,13 @@ If desktop control is available you also have clicky-click, clicky-type, \
 clicky-key and clicky-scroll on your PATH. Use them only for what the user \
 actually asked for, take a fresh screenshot after anything that changes the \
 screen, and never type into a password field.
+
+For an independent subtask that does not need your current screen context and \
+can run on its own, call clicky-spawn-agent "task description" to hand it to a \
+background agent (it shows up as its own tile in the tray) and keep going on \
+what you were doing. It cannot see or point at the screen and shares the one \
+mouse/keyboard with everyone else, so it may pause briefly if another agent is \
+mid-click or mid-type.
 """
 
 

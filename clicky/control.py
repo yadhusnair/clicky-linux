@@ -52,7 +52,9 @@ class DesktopControl:
     """XTEST-backed input synthesis on its own display connection."""
 
     def __init__(self):
-        self._lock = threading.Lock()
+        # Reentrant: click() holds the lock for its whole action (move + press/
+        # release) and calls move() internally, which takes the same lock.
+        self._lock = threading.RLock()
         self._x11 = None
         self._xtst = None
         self._display = None
@@ -135,11 +137,14 @@ class DesktopControl:
     def click(self, x: int | None = None, y: int | None = None,
               button: str | int = "left", count: int = 1) -> None:
         self._connect()
-        if x is not None and y is not None:
-            self.move(x, y)
-            time.sleep(0.04)
         code = BUTTON_NAMES.get(str(button).lower(), button if isinstance(button, int) else 1)
+        # One whole click (move + press/release) is one logical action: hold
+        # the lock across all of it so a concurrent agent's input can't land
+        # in between the move and the button event.
         with self._lock:
+            if x is not None and y is not None:
+                self.move(x, y)
+                time.sleep(0.04)
             for index in range(max(1, int(count))):
                 if index:
                     time.sleep(0.09)  # inside the double-click window
@@ -200,11 +205,13 @@ class DesktopControl:
     def type_text(self, text: str, delay: float = 0.012) -> None:
         """Type a string one character at a time, borrowing keycodes as needed."""
         self._connect()
-        for character in str(text):
-            keysym = self._keysym_for_char(character)
-            if not keysym:
-                continue
-            with self._lock:
+        # Hold the lock for the whole string: typing is one logical action,
+        # and a concurrent agent's keystrokes must not interleave with it.
+        with self._lock:
+            for character in str(text):
+                keysym = self._keysym_for_char(character)
+                if not keysym:
+                    continue
                 code, shifted, restore = self._resolve(keysym)
                 if not code:
                     continue
@@ -220,7 +227,7 @@ class DesktopControl:
                 if restore:
                     self._release_scratch(restore)
                 self._x11.XFlush(self._display)
-            time.sleep(max(0.0, delay))
+                time.sleep(max(0.0, delay))
 
     def pointer_position(self) -> tuple[int, int]:
         self._connect()

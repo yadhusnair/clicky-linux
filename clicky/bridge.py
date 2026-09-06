@@ -179,6 +179,15 @@ class _Handler(BaseHTTPRequestHandler):
         app.ask_async(text, capture=capture, mode=mode, source="bridge")
         self._reply(202, {"ok": True, "accepted": True})
 
+    def _route_agent_spawn(self, app, payload: dict):
+        task = str(payload.get("task") or "").strip()
+        if not task:
+            return self._reply(400, {"ok": False, "error": "task is required"})
+        job = app.agents.spawn(task)
+        if job is None:
+            return self._reply(429, {"ok": False, "error": "too many background agents running"})
+        self._reply(202, {"ok": True, "id": job.id})
+
     def _route_reset(self, app, _payload: dict):
         app.reset_conversation()
         self._reply(200, {"ok": True})

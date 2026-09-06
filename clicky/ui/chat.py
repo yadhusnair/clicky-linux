@@ -107,6 +107,20 @@ CSS = b"""
 .clicky-menu-item:active {
     background-color: rgba(40, 100, 240, 0.90);
 }
+
+.clicky-tile {
+    background-image: linear-gradient(160deg,
+        rgba(255, 255, 255, 0.10) 0%,
+        rgba(255, 255, 255, 0.03) 35%,
+        rgba(20, 20, 30, 0.68) 100%);
+    background-color: rgba(22, 22, 32, 0.62);
+    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 6px 22px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+.clicky-tile-running { border-color: rgba(255, 184, 77, 0.45); }
+.clicky-tile-done     { border-color: rgba(77, 216, 138, 0.4); }
+.clicky-tile-error    { border-color: rgba(255, 107, 107, 0.5); }
 """
 
 

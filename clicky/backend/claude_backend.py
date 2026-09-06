@@ -32,7 +32,7 @@ TERMINAL_KEYS = ("stop_reason", "total_cost_usd")
 DEFAULT_AGENT_TOOLS = [
     "Bash(clicky-shot:*)", "Bash(clicky-click:*)", "Bash(clicky-move:*)",
     "Bash(clicky-type:*)", "Bash(clicky-key:*)", "Bash(clicky-scroll:*)",
-    "Bash(clicky-point:*)", "Bash(clicky-say:*)",
+    "Bash(clicky-point:*)", "Bash(clicky-say:*)", "Bash(clicky-spawn-agent:*)",
     "Read", "Glob", "Grep", "Edit", "Write",
 ]
 
