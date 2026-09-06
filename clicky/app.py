@@ -1,0 +1,508 @@
+"""The Clicky application.
+
+The loop: a hotkey starts listening, speech becomes text, the screen is
+captured, both go to a persistent CLI agent session, and the answer comes back
+as speech in your ear and arrows on your desktop. In agent mode the same session
+can also click, type and scroll for you.
+"""
+
+from __future__ import annotations
+
+import queue
+import re
+import threading
+import time
+from pathlib import Path
+
+from . import gtkcompat  # noqa: F401
+from gi.repository import GLib, Gtk  # noqa: E402
+
+from . import __version__, memory, screen as screen_mod, sound, tools
+from .backend.factory import build_backend
+from .bridge import Bridge
+from .config import Config, ensure_dirs
+from .control import DesktopControl
+from .mainloop import run_on_main
+from .protocol import (AGENT_SYSTEM_PROMPT, MarkerStream, TALK_SYSTEM_PROMPT,
+                       parse_reply, spoken_form)
+from .speech import SentenceSpeaker
+from .ui.buddy import Buddy, build_menu
+from .ui.chat import ChatPanel, install_css
+from .ui.gallery import Gallery
+from .ui.hotkey import HotkeyManager
+from .ui.overlay import Overlay
+from .voice.recorder import Recorder
+from .voice.stt import SpeechToText
+from .voice.tts import TextToSpeech
+
+AGENT_TRIGGER = re.compile(r"^\s*(hey\s+)?clicky[\s,]+agent\b[:,]?\s*", re.IGNORECASE)
+WAKE_PREFIX = re.compile(r"^\s*(hey\s+)?clicky[\s,]*", re.IGNORECASE)
+
+
+class ClickyApp:
+    version = __version__
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        ensure_dirs()
+        install_css()
+
+        self.control = DesktopControl()
+        self.backend = build_backend(cfg, self._system_prompt("talk"),
+                                     self._system_prompt("agent"))
+        self.recorder = Recorder(cfg)
+        self.stt = SpeechToText(cfg)
+        self.tts = TextToSpeech(cfg)
+
+        self.overlay = Overlay(cfg.get("ui.accent", "#7c5cff"))
+        self.gallery = Gallery(cfg)
+        self.chat = ChatPanel(cfg, self._submit_typed, self.stop_current, self.reset_conversation)
+        self.buddy = Buddy(cfg, self._on_buddy_click, self._on_buddy_menu)
+
+        self.hotkeys = HotkeyManager()
+        self.bridge = Bridge(self, cfg)
+        self._jobs: queue.Queue = queue.Queue()
+        self._worker = threading.Thread(target=self._work, daemon=True, name="clicky-worker")
+        self._last_shot: screen_mod.Shot | None = None
+        self._busy = False
+        self._notes: list[str] = []
+        self._menu = None
+
+    # ------------------------------------------------------------------ prompts
+
+    def _system_prompt(self, mode: str) -> str:
+        base = AGENT_SYSTEM_PROMPT if mode == "agent" else TALK_SYSTEM_PROMPT
+        extra = memory.prompt_section(self.cfg)
+        if mode == "agent" and self.control_allowed():
+            extra += ("\nDesktop control is available. These are on your PATH:\n"
+                      + tools.describe()
+                      + "\nCoordinates are absolute screen pixels. Take a fresh "
+                        "clicky-shot after anything that changes the screen, and "
+                        "never type into a password field.\n")
+        return base + extra
+
+    # -------------------------------------------------------------------- start
+
+    def start(self) -> None:
+        self._worker.start()
+        if self.cfg.get("voice.enabled", True) and self.stt.available():
+            threading.Thread(target=self.stt.warm, daemon=True, name="clicky-stt-warm").start()
+
+        self._notes.append(self.bridge.start())
+        if self.bridge.server is not None:
+            self.backend.set_env(tools.agent_env(self.bridge.host, self.bridge.port,
+                                                 self.bridge.token))
+        elif self.control_allowed():
+            self._notes.append("desktop control off: the bridge did not start")
+
+        self._bind_hotkeys()
+        self.backend.start()
+
+        if not self.cfg.get("ui.start_hidden", False):
+            self.buddy.show_all()
+        self.set_state("idle")
+        self.chat.set_status(self._status_line())
+        for note in self._notes:
+            print(f"clicky: {note}", flush=True)
+
+    def _bind_hotkeys(self) -> None:
+        if not self.hotkeys.available():
+            self._notes.append(f"hotkeys off ({self.hotkeys.error})")
+            return
+        plan = [
+            ("talk", self._talk_press, self._talk_release),
+            ("agent", self._agent_press, self._agent_release),
+            ("ask", lambda: GLib.idle_add(self._open_chat), None),
+            ("dismiss", lambda: GLib.idle_add(self._dismiss), None),
+        ]
+        bound = []
+        for name, press, release in plan:
+            spec = self.cfg.get(f"hotkeys.{name}")
+            if spec and self.hotkeys.bind(spec, on_press=press, on_release=release):
+                bound.append(f"{spec} {name}")
+        self.hotkeys.start()
+        self._notes.append("hotkeys: " + (", ".join(bound) if bound
+                                          else f"none bound ({self.hotkeys.error})"))
+
+    # ------------------------------------------------------------------- state
+
+    def set_state(self, state: str) -> None:
+        GLib.idle_add(self.buddy.set_state, state)
+        self.bridge.publish("state", state=state)
+
+    def control_allowed(self, mode: str = "agent") -> bool:
+        if not self.cfg.get("control.enabled", True):
+            return False
+        if self.cfg.get("control.agent_only", True) and mode != "agent":
+            # Talk mode answers and points. It never touches the pointer.
+            return mode == "agent"
+        return True
+
+    def status(self) -> dict:
+        return {
+            "version": self.version,
+            "engine": self.backend.name,
+            "busy": self._busy,
+            "state": self.buddy.state,
+            "stt": self.stt.describe(),
+            "tts": self.tts.describe(),
+            "control": self.control_allowed() and self.control.available(),
+            "hotkeys": self.cfg.get("hotkeys"),
+        }
+
+    def _status_line(self) -> str:
+        return f"{self.backend.name} · ears {self.stt.describe()} · voice {self.tts.describe()}"
+
+    # ------------------------------------------------------- push to talk flow
+
+    def _talk_press(self) -> None:
+        self._begin_listening()
+
+    def _talk_release(self) -> None:
+        self._end_listening("talk")
+
+    def _agent_press(self) -> None:
+        self._begin_listening()
+
+    def _agent_release(self) -> None:
+        self._end_listening("agent")
+
+    def _begin_listening(self) -> None:
+        if self._busy:
+            self.chat.set_status("still working on the last one")
+            return
+        if not self.cfg.get("voice.enabled", True) or not self.recorder.available():
+            GLib.idle_add(self._open_chat)
+            return
+        if not self.stt.available():
+            self._note("no speech-to-text engine yet, opening the text box instead")
+            GLib.idle_add(self._open_chat)
+            return
+        self.tts.stop()                     # barge-in: talking over Clicky stops it
+        if self.recorder.start():
+            self.set_state("listening")
+            sound.play("listening", enabled=self.cfg.get("sounds.enabled", True))
+
+    def _end_listening(self, mode: str) -> None:
+        if not self.recorder.recording:
+            return
+        wav = self.recorder.stop()
+        self.set_state("idle")
+        if not wav:
+            if self.recorder.last_error:
+                self._note(self.recorder.last_error)
+            return
+        self._jobs.put({"kind": "voice", "wav": wav, "mode": mode})
+        self.set_state("agent" if mode == "agent" else "thinking")
+
+    # -------------------------------------------------------------- entry points
+
+    def ask_async(self, text: str, capture: bool = True, mode: str = "talk",
+                  source: str = "ui") -> None:
+        self._jobs.put({"kind": "text", "text": text, "capture": capture,
+                        "mode": mode, "source": source})
+        self.set_state("agent" if mode == "agent" else "thinking")
+
+    def _submit_typed(self, text: str) -> None:
+        mode = "talk"
+        if AGENT_TRIGGER.match(text):
+            mode = "agent"
+            text = AGENT_TRIGGER.sub("", text)
+        self.chat.append("you", text, "you")
+        self.ask_async(text, capture=bool(self.cfg.get("capture.on_ask", True)), mode=mode)
+
+    def stop_current(self) -> None:
+        self.tts.stop()
+        self.backend.interrupt()
+        self.overlay.clear()
+        self._busy = False
+        self.set_state("idle")
+        self.chat.set_status("stopped")
+        self.bridge.publish("stopped")
+
+    def reset_conversation(self) -> None:
+        self.stop_current()
+        self.backend.reset()
+        self.chat.clear()
+        self.chat.append("", "new conversation", "note")
+        self.chat.set_status(self._status_line())
+
+    # ------------------------------------------------------------------ worker
+
+    def _work(self) -> None:
+        while True:
+            job = self._jobs.get()
+            try:
+                self._run_job(job)
+            except Exception as exc:  # one bad turn must never take the app down
+                self._note(f"something went wrong: {exc}")
+                self._flash_error()
+            finally:
+                self._busy = False
+
+    def _run_job(self, job: dict) -> None:
+        self._busy = True
+        mode = job.get("mode", "talk")
+
+        text = self._job_text(job)
+        if text is None:
+            return
+        if job["kind"] == "voice":
+            if AGENT_TRIGGER.match(text):
+                mode = "agent"
+                text = AGENT_TRIGGER.sub("", text)
+            else:
+                text = WAKE_PREFIX.sub("", text)
+            self.chat.append("you", text, "you")
+            self.bridge.publish("heard", text=text, mode=mode)
+
+        capture = self._should_capture(job)
+        self.set_state("agent" if mode == "agent" else "thinking")
+        print(f"clicky: [{mode}] {text[:120]}", flush=True)
+
+        shot = None
+        images: list[str] = []
+        if capture:
+            self.chat.set_status("looking at your screen…")
+            shot = self.capture_screen()
+            if shot:
+                images = [shot.path]
+                text = (f"[screenshot attached: monitor {shot.monitor}, "
+                        f"{shot.width}x{shot.height} logical pixels, "
+                        f"origin {shot.origin_x},{shot.origin_y}]\n\n{text}")
+            else:
+                self._note("could not capture the screen"
+                           + (" (Wayland blocks direct capture; install grim)"
+                              if screen_mod.is_wayland() else ""))
+
+        self.chat.set_status("thinking…")
+        reply, streamed = self._converse(text, images, mode, shot)
+
+        if shot and not self.cfg.get("capture.keep_screenshots", False):
+            screen_mod.cleanup(shot.path)
+
+        if not reply.ok:
+            self._note(reply.error or "the agent did not answer")
+            self._flash_error()
+            return
+
+        self._finish_turn(reply, streamed, shot, mode)
+
+    # ------------------------------------------------------------- turn helpers
+
+    def _job_text(self, job: dict) -> str | None:
+        if job["kind"] != "voice":
+            if job.get("source") == "bridge":
+                self.chat.append("bridge", job["text"], "you")
+            return job["text"]
+
+        self.chat.set_status("transcribing…")
+        transcript = self.stt.transcribe(job["wav"])
+        Path(job["wav"]).unlink(missing_ok=True)
+        if not transcript.ok or not transcript.text:
+            self._note(f"did not catch that ({transcript.error or 'no speech'})")
+            self.set_state("idle")
+            return None
+        return transcript.text
+
+    def _should_capture(self, job: dict) -> bool:
+        if job["kind"] == "voice":
+            return bool(self.cfg.get("capture.on_talk", True))
+        return bool(job.get("capture", True))
+
+    def _converse(self, text: str, images: list[str], mode: str, shot):
+        """Run one turn, drawing and speaking as the answer arrives."""
+        stream = MarkerStream()
+        speaker = SentenceSpeaker(
+            self.tts,
+            enabled=bool(self.cfg.get("voice.enabled", True)
+                         and self.cfg.get("ui.speak_while_streaming", True)
+                         and self.tts.available()),
+        )
+        state = {"prose": "", "drew": False, "spoke": False, "ttl": None}
+
+        def consume(chunk) -> None:
+            if chunk.prose:
+                state["prose"] += chunk.prose
+                self.chat.append_stream(chunk.prose)
+                speaker.feed(chunk.prose)
+            if chunk.markers and (shot or self._last_shot):
+                state["drew"] = True
+                GLib.idle_add(self.overlay.add_annotation, chunk.markers,
+                              shot or self._last_shot, chunk.ttl or 12.0)
+                if not self.buddy.state == "speaking":
+                    self.set_state("speaking")
+            if chunk.images:
+                GLib.idle_add(self.gallery.show_images, chunk.images)
+            if chunk.ttl is not None:
+                state["ttl"] = chunk.ttl
+            if chunk.speak:
+                speaker.drop()
+                self.tts.enqueue(spoken_form(chunk.speak))
+                state["spoke"] = True
+
+        def on_event(event: dict) -> None:
+            kind = event.get("type")
+            if kind == "delta":
+                consume(stream.feed(event.get("text", "")))
+            elif kind == "tool":
+                self.chat.set_status(f"using {event.get('name')}…")
+                self.bridge.publish("tool", name=event.get("name"))
+
+        self.chat.begin_stream("clicky")
+        reply = self.backend.ask(text, images=images, mode=mode, on_event=on_event)
+
+        if reply.ok and not state["prose"]:
+            # A backend that cannot stream hands the whole answer over at once.
+            consume(stream.feed(reply.text))
+        consume(stream.flush())
+        speaker.flush()
+        state["spoke"] = state["spoke"] or speaker.spoke_anything
+        return reply, state
+
+    def _finish_turn(self, reply, streamed: dict, shot, mode: str) -> None:
+        prose = streamed["prose"].strip()
+        if not prose:
+            prose, annotation = parse_reply(reply.text)
+            if annotation.markers and (shot or self._last_shot):
+                GLib.idle_add(self.overlay.show_annotation, annotation, shot or self._last_shot)
+                streamed["drew"] = True
+            if annotation.images:
+                GLib.idle_add(self.gallery.show_images, annotation.images)
+            if annotation.speak and not streamed["spoke"] and self.tts.available() \
+                    and self.cfg.get("voice.enabled", True):
+                self.tts.enqueue(spoken_form(annotation.speak))
+                streamed["spoke"] = True
+
+        self.chat.end_stream(prose or "(no answer)")
+        self.chat.set_status(self._status_line())
+        self.bridge.publish("reply", text=prose, mode=mode, drew=streamed["drew"])
+        print(f"clicky: reply {len(reply.text)} chars, drew={streamed['drew']}", flush=True)
+
+        if streamed["spoke"]:
+            self.set_state("speaking")
+            self.tts.wait_until_quiet(timeout=180)
+        if mode == "agent":
+            sound.play("done", self.cfg.get("sounds.agent_done", ""),
+                       enabled=self.cfg.get("sounds.enabled", True))
+        self.set_state("idle")
+
+    def _flash_error(self) -> None:
+        self.set_state("error")
+        sound.play("error", enabled=self.cfg.get("sounds.enabled", True))
+        time.sleep(1.2)
+        self.set_state("idle")
+
+    def _note(self, text: str) -> None:
+        # Also goes to the terminal: the chat panel is usually hidden, and a
+        # silent failure is the worst kind for something driven by a hotkey.
+        print(f"clicky: {text}", flush=True)
+        self.chat.append("", text, "err")
+        self.chat.set_status(text[:90])
+        self.bridge.publish("error", message=text)
+
+    # ------------------------------------------------------------------ capture
+
+    def capture_screen(self, monitor=None):
+        """Grab the screen with Clicky's own windows out of the way."""
+        hide = [self.overlay]
+        for window in (self.buddy, self.chat, self.gallery):
+            if window.get_visible():
+                hide.append(window)
+        shot = run_on_main(
+            screen_mod.capture,
+            monitor if monitor is not None else self.cfg.get("capture.monitor", "focused"),
+            int(self.cfg.get("capture.scale_max_px", 1600)),
+            exclude_windows=hide,
+            timeout=40.0,
+        )
+        if shot:
+            self._last_shot = shot
+        return shot
+
+    # ------------------------------------------------------------------ bridge
+
+    def bridge_cursors(self, cursors: list[dict], ttl: float, normalized: bool,
+                       replace: bool = True) -> None:
+        items = []
+        for cursor in cursors:
+            if normalized:
+                x, y = self._normalised_to_screen(cursor["x"], cursor["y"])
+            else:
+                x, y = int(cursor["x"]), int(cursor["y"])
+            items.append({"kind": "point", "x": x, "y": y,
+                          "label": cursor.get("label", ""),
+                          "accent": cursor.get("accent", "")})
+        action = self.overlay.show_items if replace else self.overlay.add_items
+        GLib.idle_add(action, items, ttl)
+
+    def _normalised_to_screen(self, x: float, y: float) -> tuple[int, int]:
+        if self._last_shot is not None:
+            return self._last_shot.to_screen(x, y)
+        bx, by, bw, bh = screen_mod.full_screen_geometry()
+        return int(bx + x * bw), int(by + y * bh)
+
+    def bridge_clear(self) -> None:
+        GLib.idle_add(self.overlay.clear)
+
+    def bridge_say(self, text: str) -> None:
+        self.tts.speak(text)
+
+    def bridge_gallery(self, images: list[str]) -> None:
+        GLib.idle_add(self.gallery.show_images, images)
+
+    def bridge_screenshot(self, monitor=None):
+        return self.capture_screen(monitor)
+
+    # ---------------------------------------------------------------- buddy UI
+
+    def _on_buddy_click(self) -> None:
+        if self.chat.get_visible():
+            self.chat.hide()
+        else:
+            self._open_chat()
+
+    def _open_chat(self) -> bool:
+        self.chat.present_focused()
+        return False
+
+    def _dismiss(self) -> bool:
+        self.overlay.clear()
+        self.tts.stop()
+        self.gallery.hide()
+        return False
+
+    def _on_buddy_menu(self, event) -> None:
+        control_state = "on" if (self.control_allowed() and self.control.available()) else "off"
+        items = [
+            ("Ask…", lambda: GLib.idle_add(self._open_chat)),
+            ("Look at my screen", lambda: self.ask_async(
+                "What am I looking at? Point at the most important thing.")),
+            (None, None),
+            ("Clear drawing", lambda: GLib.idle_add(self.overlay.clear)),
+            ("Stop talking", self.tts.stop),
+            ("New conversation", self.reset_conversation),
+            (None, None),
+            (f"Engine: {self.backend.name}", lambda: None),
+            (f"Ears: {self.stt.describe()}", lambda: None),
+            (f"Voice: {self.tts.describe()}", lambda: None),
+            (f"Desktop control: {control_state}", lambda: None),
+            (None, None),
+            ("Quit", self.quit),
+        ]
+        self._menu = build_menu(items)  # keep a reference so it is not collected
+        self._menu.popup_at_pointer(event)
+
+    # ------------------------------------------------------------------- exit
+
+    def quit(self) -> None:
+        try:
+            self.buddy.remember_position()
+            self.cfg.save()
+        except Exception:
+            pass
+        self.hotkeys.stop()
+        self.bridge.stop()
+        self.tts.stop()
+        self.backend.stop()
+        Gtk.main_quit()

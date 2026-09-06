@@ -1,0 +1,78 @@
+{
+  "backend": {
+    "engine": "claude",
+    "model": "",
+    "effort": "",
+    "permission_mode": "dontAsk",
+    "agent_permission_mode": "acceptEdits",
+    "workdir": "/home/sysadmin",
+    "add_dirs": [],
+    "extra_args": [],
+    "bare": false,
+    "turn_timeout_sec": 300
+  },
+  "hotkeys": {
+    "talk": "super+grave",
+    "ask": "super+space",
+    "agent": "super+shift+grave",
+    "dismiss": "super+Escape"
+  },
+  "capture": {
+    "on_talk": true,
+    "on_ask": true,
+    "scale_max_px": 1600,
+    "keep_screenshots": false,
+    "monitor": "focused"
+  },
+  "voice": {
+    "enabled": true,
+    "stt": {
+      "provider": "auto",
+      "model": "base.en",
+      "whispercpp_bin": "",
+      "whispercpp_model": "",
+      "language": "en",
+      "api_base": "",
+      "api_key_env": "",
+      "api_model": "whisper-large-v3-turbo"
+    },
+    "tts": {
+      "provider": "auto",
+      "piper_bin": "",
+      "piper_model": "",
+      "espeak_voice": "en-us",
+      "rate": 175,
+      "elevenlabs": {
+        "api_key_env": "ELEVENLABS_API_KEY",
+        "voice_id": "21m00Tcm4TlvDq8ikWAM",
+        "model_id": "eleven_turbo_v2_5",
+        "output_format": "mp3_44100_128"
+      }
+    },
+    "record": {
+      "backend": "auto",
+      "device": "",
+      "max_seconds": 60,
+      "sample_rate": 16000
+    }
+  },
+  "ui": {
+    "buddy_size": 76,
+    "buddy_position": [
+      40,
+      120
+    ],
+    "accent": "#7c5cff",
+    "overlay_ttl_sec": 12,
+    "chat_width": 460,
+    "chat_height": 520,
+    "font_scale": 1.0,
+    "start_hidden": false
+  },
+  "bridge": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 32123,
+    "require_token": true
+  }
+}

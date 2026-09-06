@@ -1,0 +1,372 @@
+"""The contract between Clicky and the CLI agent underneath it.
+
+The agent talks in plain prose and marks things on screen with inline markers:
+
+    [POINT:0.51,0.22:Settings gear]
+    [BOX:0.44,0.18,0.12,0.06:the toolbar]
+    [IMAGE:/home/you/diagram.png]
+
+Markers are stripped out of what the user reads and hears. Because they are
+inline, they can be acted on the moment they arrive: the arrow lands while the
+sentence is still being spoken, which is what makes the thing feel alive.
+
+A trailing ```clicky JSON block is also accepted for anything a marker cannot
+express, such as a per-marker colour or a custom lifetime.
+
+Coordinates are fractions of the attached screenshot, so they survive scaling
+and multiple monitors. A value above 1 is read as a raw screenshot pixel
+instead, because models sometimes answer in pixels no matter what you ask.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+BLOCK_RE = re.compile(r"```clicky\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+MARKER_RE = re.compile(
+    r"\[(POINT|BOX|IMAGE|CAPTION)\s*:\s*([^\]]*)\]",
+    re.IGNORECASE,
+)
+# A marker that has only partially arrived over the stream, e.g. "[POINT:0.5,0."
+PARTIAL_RE = re.compile(r"\[(?:P(?:O(?:I(?:N(?:T)?)?)?)?|B(?:O(?:X)?)?|I(?:M(?:A(?:G(?:E)?)?)?)?"
+                        r"|C(?:A(?:P(?:T(?:I(?:O(?:N)?)?)?)?)?)?)?[^\]]*$")
+
+TALK_SYSTEM_PROMPT = """\
+You are Clicky, an AI buddy that lives on the user's Linux desktop. You can see \
+their screen and you answer out loud, briefly, like a friend leaning over their \
+shoulder.
+
+How to answer:
+- Under 40 spoken words. Conversational. No markdown, no lists, no headings.
+- Read the attached screenshot before answering. What is actually on screen \
+beats general advice every time.
+- Point at whatever you are talking about, in the same breath.
+- Never invent UI that is not in the screenshot. If you cannot find the thing, \
+say so and say where to look instead.
+- Answer, point, explain. Do not modify files or run commands in this mode.
+
+To draw on their screen, put markers inline, exactly where they belong in the \
+sentence:
+
+    [POINT:x,y:short label]          an arrow with a caption
+    [BOX:x,y,w,h:short label]        a highlight rectangle
+    [IMAGE:/absolute/path.png]       opens a picture in the gallery
+
+x, y, w and h are fractions of the screenshot, 0 to 1, with 0,0 at the top \
+left. Labels are two or three words. Use several points when several things \
+matter.
+
+Example: "It is up here [POINT:0.93,0.06:Settings] behind the gear icon."
+
+Nothing else is needed. Do not describe the markers, do not wrap them in code \
+fences, and do not mention coordinates out loud.
+"""
+
+AGENT_SYSTEM_PROMPT = """\
+You are Clicky in agent mode on the user's Linux desktop. They asked you to do \
+something, not to explain it. Use your tools and finish the job.
+
+- Work in the configured project directory. Do not narrate every step.
+- Finish the whole task, then report what changed in under 40 spoken words.
+- Stop and ask if the task is destructive, ambiguous, or reaches outside the \
+working directory.
+- You may point at the screen with the same inline markers as talk mode:
+  [POINT:x,y:label] and [BOX:x,y,w,h:label], coordinates as fractions 0 to 1.
+
+If desktop control is available you also have clicky-click, clicky-type, \
+clicky-key and clicky-scroll on your PATH. Use them only for what the user \
+actually asked for, take a fresh screenshot after anything that changes the \
+screen, and never type into a password field.
+"""
+
+
+@dataclass
+class Marker:
+    """One thing to draw over the desktop."""
+
+    kind: str = "point"          # point | box
+    x: float = 0.0
+    y: float = 0.0
+    w: float = 0.0
+    h: float = 0.0
+    label: str = ""
+    accent: str = ""             # optional per-marker colour, "#rrggbb"
+
+    def to_screen(self, shot) -> dict:
+        """Resolve fractions against a screenshot into absolute screen pixels."""
+        px, py = shot.to_screen(self.x, self.y)
+        item = {"kind": self.kind, "x": px, "y": py, "label": self.label,
+                "accent": self.accent}
+        if self.kind == "box":
+            item["w"] = max(1, int(self.w * shot.width))
+            item["h"] = max(1, int(self.h * shot.height))
+        return item
+
+
+@dataclass
+class Annotation:
+    speak: str = ""
+    markers: list[Marker] = field(default_factory=list)
+    images: list[str] = field(default_factory=list)
+    ttl: float = 12.0
+
+    def is_empty(self) -> bool:
+        return not (self.markers or self.images)
+
+
+# --------------------------------------------------------------------- parsing
+
+def parse_reply(text: str) -> tuple[str, Annotation]:
+    """Split a finished agent reply into readable prose and drawing instructions."""
+    annotation = Annotation()
+    prose = text or ""
+
+    for match in BLOCK_RE.finditer(prose):
+        _apply_block(match.group(1), annotation)
+    prose = BLOCK_RE.sub("", prose)
+
+    prose, markers, images = extract_markers(prose)
+    annotation.markers.extend(markers)
+    annotation.images.extend(images)
+
+    prose = _tidy(prose)
+    if not annotation.speak:
+        annotation.speak = spoken_form(prose)
+    return prose, annotation
+
+
+def extract_markers(text: str) -> tuple[str, list[Marker], list[str]]:
+    """Pull every inline marker out of a chunk of text."""
+    markers: list[Marker] = []
+    images: list[str] = []
+
+    def replace(match: re.Match) -> str:
+        kind = match.group(1).upper()
+        body = match.group(2).strip()
+        if kind == "IMAGE":
+            if body:
+                images.append(body.strip("'\" "))
+            return ""
+        if kind == "CAPTION":
+            marker = _parse_point(body)
+            if marker:
+                markers.append(marker)
+            return ""
+        if kind == "POINT":
+            marker = _parse_point(body)
+        else:
+            marker = _parse_box(body)
+        if marker:
+            markers.append(marker)
+        return ""
+
+    return MARKER_RE.sub(replace, text), markers, images
+
+
+@dataclass
+class StreamChunk:
+    """What one delta contributed once markers and fences were taken out."""
+
+    prose: str = ""
+    markers: list[Marker] = field(default_factory=list)
+    images: list[str] = field(default_factory=list)
+    speak: str = ""
+    ttl: float | None = None
+
+    def __bool__(self) -> bool:
+        return bool(self.prose or self.markers or self.images or self.speak)
+
+
+class MarkerStream:
+    """Incremental parser for a reply that arrives a few characters at a time.
+
+    Feed it deltas. It gives back only prose that is safe to show and to speak:
+    a marker split across two deltas is held until its closing bracket lands, and
+    a fenced block is held until it closes. A ```clicky block is absorbed rather
+    than spoken; any other fenced block is passed through for display.
+    """
+
+    def __init__(self):
+        self._buffer = ""
+        self._fence = None        # info string of the fence we are inside, or None
+        self._fenced = ""
+
+    def feed(self, chunk: str) -> StreamChunk:
+        self._buffer += chunk or ""
+        out = StreamChunk()
+        while True:
+            if self._fence is None:
+                index = self._buffer.find("```")
+                if index < 0:
+                    break
+                self._emit(self._buffer[:index], out)
+                remainder = self._buffer[index + 3:]
+                newline = remainder.find("\n")
+                if newline < 0:
+                    self._buffer = self._buffer[index:]   # info string still arriving
+                    return self._finish(out, hold_fence_start=True)
+                self._fence = remainder[:newline].strip().lower()
+                self._buffer = remainder[newline + 1:]
+                self._fenced = ""
+                continue
+
+            index = self._buffer.find("```")
+            if index < 0:
+                self._fenced += self._buffer
+                self._buffer = ""
+                break
+            self._fenced += self._buffer[:index]
+            self._buffer = self._buffer[index + 3:]
+            self._close_fence(out)
+        return self._finish(out)
+
+    def flush(self) -> StreamChunk:
+        out = StreamChunk()
+        if self._fence is not None:
+            self._fenced += self._buffer
+            self._buffer = ""
+            self._close_fence(out)
+        remainder, self._buffer = self._buffer, ""
+        self._emit(remainder, out)
+        return out
+
+    # ------------------------------------------------------------------ internals
+
+    def _finish(self, out: "StreamChunk", hold_fence_start: bool = False) -> "StreamChunk":
+        if self._fence is not None or hold_fence_start:
+            return out
+        # Hold back a tail that could still turn into a marker or a fence.
+        partial = PARTIAL_RE.search(self._buffer)
+        cut = partial.start() if partial else len(self._buffer)
+        for backticks in ("``", "`"):
+            if self._buffer.endswith(backticks):
+                cut = min(cut, len(self._buffer) - len(backticks))
+        ready, self._buffer = self._buffer[:cut], self._buffer[cut:]
+        self._emit(ready, out)
+        return out
+
+    def _emit(self, text: str, out: "StreamChunk") -> None:
+        if not text:
+            return
+        clean, markers, images = extract_markers(text)
+        out.prose += clean
+        out.markers.extend(markers)
+        out.images.extend(images)
+
+    def _close_fence(self, out: "StreamChunk") -> None:
+        info, body, self._fence, self._fenced = self._fence, self._fenced, None, ""
+        if (info or "").startswith("clicky"):
+            annotation = Annotation()
+            _apply_block(body, annotation)
+            out.markers.extend(annotation.markers)
+            out.images.extend(annotation.images)
+            if annotation.speak:
+                out.speak = annotation.speak
+            out.ttl = annotation.ttl
+            return
+        # Any other fenced block is shown but never spoken.
+        out.prose += f"\n```{info}\n{body}```\n"
+
+
+# --------------------------------------------------------------------- helpers
+
+def _numbers(body: str) -> tuple[list[float], str]:
+    """Split "0.4, 0.2 : label" into its numbers and its label."""
+    head, _, label = body.partition(":")
+    values: list[float] = []
+    for piece in re.split(r"[,\s]+", head.strip()):
+        if not piece:
+            continue
+        try:
+            values.append(float(piece))
+        except ValueError:
+            return values, body.strip()
+    return values, label.strip().strip("'\"")
+
+
+def _fraction(value: float, axis_hint: float = 0.0) -> float:
+    """Treat anything above 1 as a pixel count that still needs normalising."""
+    if value <= 1.0:
+        return max(0.0, min(1.0, value))
+    return max(0.0, min(1.0, value / axis_hint)) if axis_hint else 1.0
+
+
+def _parse_point(body: str) -> Marker | None:
+    values, label = _numbers(body)
+    if len(values) < 2:
+        return None
+    return Marker("point", _fraction(values[0]), _fraction(values[1]), label=label)
+
+
+def _parse_box(body: str) -> Marker | None:
+    values, label = _numbers(body)
+    if len(values) < 4:
+        return None
+    x, y = _fraction(values[0]), _fraction(values[1])
+    return Marker("box", x, y,
+                  min(1.0 - x, max(0.0, _fraction(values[2]))),
+                  min(1.0 - y, max(0.0, _fraction(values[3]))),
+                  label=label)
+
+
+def _apply_block(raw: str, annotation: Annotation) -> None:
+    """Merge a trailing ```clicky JSON block into the annotation."""
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return
+    if not isinstance(payload, dict):
+        return
+
+    annotation.speak = str(payload.get("speak") or annotation.speak)
+    point = payload.get("point")
+    if isinstance(point, dict) and "x" in point and "y" in point:
+        annotation.markers.append(
+            Marker("point", _to_fraction(point.get("x")), _to_fraction(point.get("y")),
+                   label=str(point.get("label") or ""),
+                   accent=str(point.get("accent") or point.get("accentHex") or "")))
+    for box in payload.get("boxes") or []:
+        if isinstance(box, dict) and {"x", "y", "w", "h"} <= set(box):
+            x, y = _to_fraction(box.get("x")), _to_fraction(box.get("y"))
+            annotation.markers.append(
+                Marker("box", x, y,
+                       min(1.0 - x, _to_fraction(box.get("w"))),
+                       min(1.0 - y, _to_fraction(box.get("h"))),
+                       label=str(box.get("label") or ""),
+                       accent=str(box.get("accent") or box.get("accentHex") or "")))
+    for image in payload.get("images") or []:
+        if isinstance(image, str):
+            annotation.images.append(image)
+    try:
+        annotation.ttl = max(1.0, min(120.0, float(payload.get("ttl", annotation.ttl))))
+    except (TypeError, ValueError):
+        pass
+
+
+def _to_fraction(value: Any) -> float:
+    try:
+        return _fraction(float(value))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _tidy(prose: str) -> str:
+    """Close the gaps that removing inline markers leaves behind."""
+    prose = re.sub(r"[ \t]{2,}", " ", prose)
+    prose = re.sub(r"\s+([,.;:!?])", r"\1", prose)
+    prose = re.sub(r"\n{3,}", "\n\n", prose)
+    return prose.strip()
+
+
+def spoken_form(prose: str) -> str:
+    """Strip markdown scaffolding so the speech engine reads cleanly."""
+    text = re.sub(r"```.*?```", " ", prose, flags=re.DOTALL)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"[*_#>|]", " ", text)
+    text = re.sub(r"^\s*[-+]\s+", "", text, flags=re.MULTILINE)
+    text = re.sub(r"https?://\S+", "a link", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:600]

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Clicky
+GenericName=AI desktop buddy
+Comment=An AI buddy that watches your screen and points at things
+Exec=clicky
+Icon=clicky
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=ai;assistant;voice;screen;
+StartupNotify=false
+X-GNOME-UsesNotifications=false

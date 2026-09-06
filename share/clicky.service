@@ -1,0 +1,16 @@
+[Unit]
+Description=Clicky, an AI desktop buddy
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/clicky
+Restart=on-failure
+RestartSec=5
+# Uncomment if you use ElevenLabs for speech, or a hosted transcription API.
+# Environment=ELEVENLABS_API_KEY=...
+# Environment=GROQ_API_KEY=...
+
+[Install]
+WantedBy=graphical-session.target
