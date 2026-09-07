@@ -16,6 +16,8 @@ class Reply:
     error: str = ""
     cost_usd: float = 0.0
     session_id: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
 
 
 class Backend:

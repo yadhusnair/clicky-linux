@@ -15,6 +15,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import cairo
+
 from . import gtkcompat  # noqa: F401  (pins GTK 3 before Gdk resolves)
 from gi.repository import Gdk, GdkPixbuf  # noqa: E402
 
@@ -186,6 +188,50 @@ def cleanup(path: str) -> None:
         Path(path).unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def stitch(paths: list[str], out_path: str, horizontal: bool = False,
+          cap_px: int = 2400) -> tuple[int, int] | None:
+    """Paste a sequence of screenshots end to end into one image.
+
+    Used for a scrolled capture: several viewports of the same window,
+    stacked so the model sees a whole tall page in one go instead of one
+    reply per screenful. Downscaled if the result would exceed `cap_px`
+    on its long edge, same reasoning as the per-shot downscale in
+    `capture()` -- a taller image still costs more vision tokens, so an
+    unbounded stitch would defeat the point of doing this in one turn.
+    """
+    pixbufs = [GdkPixbuf.Pixbuf.new_from_file(p) for p in paths if Path(p).exists()]
+    if not pixbufs:
+        return None
+
+    if horizontal:
+        width = sum(pb.get_width() for pb in pixbufs)
+        height = max(pb.get_height() for pb in pixbufs)
+    else:
+        width = max(pb.get_width() for pb in pixbufs)
+        height = sum(pb.get_height() for pb in pixbufs)
+
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
+    ctx = cairo.Context(surface)
+    offset = 0
+    for pb in pixbufs:
+        x, y = (offset, 0) if horizontal else (0, offset)
+        Gdk.cairo_set_source_pixbuf(ctx, pb, x, y)
+        ctx.paint()
+        offset += pb.get_width() if horizontal else pb.get_height()
+
+    longest = max(width, height)
+    if cap_px and longest > cap_px:
+        ratio = cap_px / longest
+        result = Gdk.pixbuf_get_from_surface(surface, 0, 0, width, height)
+        result = result.scale_simple(max(1, int(width * ratio)), max(1, int(height * ratio)),
+                                     GdkPixbuf.InterpType.BILINEAR)
+        result.savev(out_path, "png", [], [])
+        return result.get_width(), result.get_height()
+
+    surface.write_to_png(out_path)
+    return width, height
 
 
 def _pump_events() -> None:

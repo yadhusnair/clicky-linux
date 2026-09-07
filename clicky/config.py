@@ -20,12 +20,15 @@ CACHE_HOME = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "c
 
 DEFAULTS: dict[str, Any] = {
     "backend": {
-        # "claude" keeps one long-lived streaming session alive (true multi-turn
-        # memory). "agy" re-invokes the CLI per turn with --continue.
+        # Both "claude" and "agy" keep one long-lived streaming session alive
+        # (true multi-turn memory with prompt-cache reuse across turns).
         "engine": "claude",
-        "model": "",                    # "" = whatever the CLI defaults to
-        "talk_model": "",               # override model for 'talk'/'ask' hotkeys
-        "agent_model": "",              # override model for 'agent' hotkey
+        "model": "",                    # overrides claude_model/agy_model below, whichever engine is active
+        "talk_model": "",               # overrides "model" for 'talk'/'ask' hotkeys
+        "agent_model": "",              # overrides "model" for 'agent' hotkey
+        # Cheapest current model per engine, used when nothing above overrides it.
+        "claude_model": "claude-haiku-4-5",
+        "agy_model": "gemini-3.8-flash-low",
         "effort": "",                   # claude: low|medium|high|xhigh|max
         "permission_mode": "dontAsk",   # talk mode; agent mode overrides this
         "agent_permission_mode": "acceptEdits",
@@ -39,6 +42,9 @@ DEFAULTS: dict[str, Any] = {
         "turn_timeout_sec": 300,
         "stream": True,                 # draw and speak while the answer arrives
         "agy_sandbox_talk": True,
+        # claude only: "auto" lets the CLI summarise older turns once context
+        "autocompact": "auto",           # gets large instead of resending it in full forever.
+        "idle_reset_minutes": 30,        # start a fresh conversation after this long with no turns; 0 disables
     },
     "control": {
         # Desktop control (click, type, key, scroll) for agent mode only.

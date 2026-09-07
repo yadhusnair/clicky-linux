@@ -74,6 +74,15 @@ class Overlay(Gtk.Window):
         self.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
         self.stick()
 
+        self._dragged_item = None
+        self._drag_start_ptr = (0.0, 0.0)
+        self._drag_start_offset = [0.0, 0.0]
+        
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
+        self.connect("button-press-event", self._on_button_press)
+        self.connect("motion-notify-event", self._on_motion)
+        self.connect("button-release-event", self._on_button_release)
+
         screen = self.get_screen()
         visual = screen.get_rgba_visual()
         if visual is not None:
@@ -86,7 +95,40 @@ class Overlay(Gtk.Window):
 
         self._reposition()
 
+
+    def _on_button_press(self, widget, event):
+        if event.button == 1:
+            for item in self._items:
+                rect = item.get("label_rect")
+                if rect:
+                    bx, by, bw, bh = rect
+                    if bx <= event.x <= bx + bw and by <= event.y <= by + bh:
+                        self._dragged_item = item
+                        self._drag_start_ptr = (event.x, event.y)
+                        self._drag_start_offset = list(item.setdefault("drag_offset", [0.0, 0.0]))
+                        # Keep it alive forever while dragging
+                        self._ttl = max(self._ttl, (time.monotonic() - self._started) + 120.0)
+                        return True
+        return False
+
+    def _on_motion(self, widget, event):
+        if self._dragged_item:
+            dx = event.x - self._drag_start_ptr[0]
+            dy = event.y - self._drag_start_ptr[1]
+            self._dragged_item["drag_offset"][0] = self._drag_start_offset[0] + dx
+            self._dragged_item["drag_offset"][1] = self._drag_start_offset[1] + dy
+            self.queue_draw()
+            return True
+        return False
+
+    def _on_button_release(self, widget, event):
+        if event.button == 1 and self._dragged_item:
+            self._dragged_item = None
+            return True
+        return False
+
     # ------------------------------------------------------------- lifecycle
+
 
     def _reposition(self) -> None:
         x, y, width, height = full_screen_geometry()
@@ -208,12 +250,21 @@ class Overlay(Gtk.Window):
         if accent:
             prepared["colour"] = parse_rgb(accent, self.accent)
         elif index == 0:
-            # The lone/first marker keeps the user's configured accent, so a
-            # single point-at-one-thing reply looks exactly as it always has.
             prepared["colour"] = self.accent
         else:
             prepared["colour"] = parse_rgb(AUTO_PALETTE[(index - 1) % len(AUTO_PALETTE)])
         prepared["born"] = index * STAGGER_SECONDS
+
+        seat = self.get_display().get_default_seat()
+        pointer = seat.get_pointer() if seat else None
+        if pointer:
+            _screen, mx, my = pointer.get_position()
+            prepared["start_x"] = float(mx)
+            prepared["start_y"] = float(my)
+        else:
+            prepared["start_x"] = item.get("x", 0.0)
+            prepared["start_y"] = item.get("y", 0.0)
+            
         return prepared
 
     def _present(self) -> None:
@@ -227,7 +278,14 @@ class Overlay(Gtk.Window):
             self._tick_id = GLib.timeout_add(FRAME_MS, self._tick)
 
     def _tick(self) -> bool:
+        for item in self._items:
+            offset = item.setdefault("drag_offset", [0.0, 0.0])
+            if item is not self._dragged_item:
+                offset[0] += (0.0 - offset[0]) * 0.15
+                offset[1] += (0.0 - offset[1]) * 0.15
+
         if not self._items:
+
             self._tick_id = None
             self.hide()
             return False
@@ -239,6 +297,23 @@ class Overlay(Gtk.Window):
         self.queue_draw()
         return True
 
+    def _draw_overlay_cursor(self, ctx, x, y, r, g, b, alpha=1.0, scale=1.0):
+        ctx.save()
+        ctx.translate(x, y)
+        ctx.scale(scale, scale)
+        ctx.rotate(math.radians(-45))
+        ctx.new_path()
+        ctx.move_to(0, 0)
+        ctx.line_to(-6, 10.39)
+        ctx.line_to(6, 10.39)
+        ctx.close_path()
+        ctx.set_source_rgba(r, g, b, alpha)
+        ctx.fill_preserve()
+        ctx.set_source_rgba(1, 1, 1, alpha * 0.5)
+        ctx.set_line_width(1.5)
+        ctx.stroke()
+        ctx.restore()
+
     def _on_draw(self, _widget, ctx: cairo.Context) -> bool:
         ctx.set_operator(cairo.OPERATOR_SOURCE)
         ctx.set_source_rgba(0, 0, 0, 0)
@@ -246,6 +321,120 @@ class Overlay(Gtk.Window):
         ctx.set_operator(cairo.OPERATOR_OVER)
         if not self._items:
             return False
+
+        elapsed = time.monotonic() - self._started
+
+        for index, item in enumerate(self._items):
+            age = elapsed - item["born"]
+            if age < 0:
+                continue
+
+            # Calculate fade out at the end
+            left = self._ttl - (elapsed - item["born"])
+            alpha = max(0.0, min(1.0, left * 2.0))
+            if alpha == 0:
+                continue
+                
+            kind = item.get("kind", "point")
+            
+            # Setup Timeline
+            t1, t2, t3 = 0.4, 0.9, 1.3
+            
+            sx, sy = item.get("start_x", item.get("x", 0.0)), item.get("start_y", item.get("y", 0.0))
+            
+            if kind == "box":
+                dsx, dsy = item["x"], item["y"]
+                dex, dey = item["x"] + item.get("width", 50), item["y"] + item.get("height", 50)
+                lpx, lpy = item["x"] + item.get("width", 50)/2, item["y"] - 30
+            elif kind == "line":
+                dsx, dsy = item["x"], item["y"]
+                dex, dey = item.get("x2", item["x"]), item.get("y2", item["y"])
+                lpx, lpy = (dsx+dex)/2, (dsy+dey)/2 - 30
+            elif kind == "circle":
+                r = item.get("width", 20)
+                dsx, dsy = item["x"], item["y"] - r
+                dex, dey = item["x"], item["y"] + r
+                lpx, lpy = item["x"], item["y"] - r - 22
+            else:
+                dsx, dsy = item["x"], item["y"]
+                dex, dey = dsx, dsy
+                lpx, lpy = dsx, dsy - 30
+                
+            cursor_x, cursor_y = sx, sy
+            draw_progress = 0.0
+            label_progress = 0.0
+            pulse = (0.5 + 0.5 * math.sin(age * 5.0))
+            
+            if age < t1:
+                p = ease_out(age / t1)
+                cursor_x = sx + (dsx - sx) * p
+                cursor_y = sy + (dsy - sy) * p
+                draw_progress = 0.0
+            elif age < t2:
+                p = ease_out((age - t1) / (t2 - t1))
+                cursor_x = dsx + (dex - dsx) * p
+                cursor_y = dsy + (dey - dsy) * p
+                draw_progress = p
+            elif age < t3:
+                p = ease_out((age - t2) / (t3 - t2))
+                cursor_x = dex + (lpx - dex) * p
+                cursor_y = dey + (lpy - dey) * p
+                draw_progress = 1.0
+            else:
+                cursor_x, cursor_y = lpx, lpy
+                draw_progress = 1.0
+                label_progress = min(1.0, (age - t3) / 0.3)
+                
+            # Draw the item based on draw_progress!
+            if kind == "box":
+                self._draw_box(ctx, item["x"], item["y"], item.get("width", 50) * max(0.01, draw_progress), item.get("height", 50) * max(0.01, draw_progress), item, alpha, pulse, draw_progress)
+            elif kind == "line":
+                self._draw_line(ctx, dsx, dsy, cursor_x, cursor_y, item, alpha, draw_progress)
+            elif kind == "arc":
+                self._draw_arc(ctx, dsx, dsy, cursor_x, cursor_y, item.get("width", 0.2), item, alpha, draw_progress)
+            elif kind == "circle":
+                self._draw_circle(ctx, item["x"], item["y"], item.get("width", 20) * draw_progress, item, alpha, pulse, draw_progress)
+            elif kind == "point":
+                self._draw_point(ctx, dsx, dsy, item, alpha, pulse, draw_progress)
+            elif kind == "text":
+                self._draw_text(ctx, dsx, dsy, item, alpha, draw_progress)
+
+            # Draw the ghost sub-cursor!
+            red, green, blue = item["colour"]
+            
+            cursor_alpha = alpha
+            if age > t3:
+                cursor_alpha = alpha * max(0.0, 1.0 - (age - t3) / 0.5)
+                
+            if cursor_alpha > 0.01:
+                self._draw_overlay_cursor(ctx, cursor_x, cursor_y, red, green, blue, alpha=cursor_alpha)
+            
+            # Draw label if it's time
+            if age >= t2 and item.get("label"):
+                tx, ty = dsx, dsy
+                if kind == "box":
+                    tx, ty = dsx + (dex - dsx)/2.0, dsy + (dey - dsy)/2.0
+                elif kind == "line":
+                    tx, ty = (dsx + dex)/2.0, (dsy + dey)/2.0
+                elif kind == "circle":
+                    tx, ty = dsx, dsy + item.get("width", 20)
+                elif kind == "arc":
+                    tx, ty = dsx + (dex - dsx)/2.0, dsy + (dey - dsy)/2.0
+                    
+                self._draw_label(ctx, lpx, lpy, item["label"], alpha * label_progress, (red, green, blue), item=item, align_center_y=True, target_pos=(tx, ty))
+
+        try:
+            region = cairo.Region()
+            for item in self._items:
+                rect = item.get("label_rect")
+                if rect:
+                    bx, by, bw, bh = rect
+                    region.union(cairo.Region(cairo.RectangleInt(int(bx), int(by), int(bw), int(bh))))
+            self.input_shape_combine_region(region)
+        except Exception:
+            pass
+
+        return False
 
         elapsed = time.monotonic() - self._started
         fade = self._fade(elapsed)
@@ -288,33 +477,19 @@ class Overlay(Gtk.Window):
         remaining = self._ttl - elapsed
         return max(0.0, min(1.0, remaining / 0.8))
 
-    def _draw_pointer(self, ctx, x, y, item, alpha, pulse, entry) -> None:
-        label = item.get("label") or ""
+    def _draw_point(self, ctx, x, y, item, alpha, pulse, entry) -> None:
         red, green, blue = item.get("colour") or self.accent
-
-        # 1. Draw triangle pointing up-left at (x,y)
+        # Just a glowing spot
+        radius = 15.0 * entry
         ctx.save()
-        ctx.translate(x, y)
+        ctx.set_source_rgba(red, green, blue, alpha * 0.1 * pulse)
+        ctx.arc(x, y, radius + 10, 0, 2 * 3.14159)
+        ctx.fill()
         
-        # Tip at (0,0). Pointing up-left (-45 degrees).
-        ctx.rotate(math.radians(-45))
-        
-        # Scale with entry animation
-        scale_factor = 1.5 * entry
-        ctx.new_path()
-        ctx.move_to(0, 0)
-        ctx.line_to(-6 * scale_factor, 10.39 * scale_factor)
-        ctx.line_to(6 * scale_factor, 10.39 * scale_factor)
-        ctx.close_path()
-        
-        ctx.set_source_rgba(red, green, blue, alpha * 0.95)
-        ctx.fill_preserve()
-
+        ctx.set_source_rgba(red, green, blue, alpha * entry)
+        ctx.arc(x, y, radius, 0, 2 * 3.14159)
+        ctx.fill()
         ctx.restore()
-
-        if label:
-            self._draw_label(ctx, x + 8 * entry, y, label, alpha, (red, green, blue),
-                              align_center_y=True)
 
     def _draw_box(self, ctx, x, y, width, height, item, alpha, pulse, entry) -> None:
         red, green, blue = item["colour"]
@@ -344,8 +519,7 @@ class Overlay(Gtk.Window):
         ctx.set_source_rgba(1, 1, 1, alpha * 0.3)
         ctx.set_line_width(1.0)
         ctx.stroke()
-        if item.get("label"):
-            self._draw_label(ctx, x, y - 30, item["label"], alpha, (red, green, blue))
+
 
     def _draw_line(self, ctx, x1, y1, x2, y2, item, alpha, entry) -> None:
         red, green, blue = item["colour"]
@@ -363,11 +537,7 @@ class Overlay(Gtk.Window):
         ctx.stroke()
         ctx.restore()
 
-        label = item.get("label") or ""
-        if label and entry > 0.6:
-            mid_x, mid_y = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-            self._draw_label(ctx, mid_x, mid_y, label, alpha, (red, green, blue),
-                              align_center_y=True)
+
 
     def _draw_arc(self, ctx, x1, y1, x2, y2, bulge, item, alpha, entry) -> None:
         red, green, blue = item["colour"]
@@ -410,10 +580,9 @@ class Overlay(Gtk.Window):
         ctx.stroke()
         ctx.restore()
 
-        if item.get("label"):
-            self._draw_label(ctx, x, y - radius - 22, item["label"], alpha, (red, green, blue))
 
-    def _draw_label(self, ctx, x, y, text, alpha, colour, align_center_y=False) -> None:
+
+    def _draw_label(self, ctx, x, y, text, alpha, colour, item=None, align_center_y=False, target_pos=None) -> None:
         red, green, blue = colour
 
         ctx.save()
@@ -437,7 +606,32 @@ class Overlay(Gtk.Window):
         x = min(max(4.0, x), max(4.0, allocation.width - box_w - 4))
         y = min(max(4.0, y), max(4.0, allocation.height - box_h - 4))
         
+        origin_x, origin_y = x, y
+        if item:
+            offset = item.setdefault("drag_offset", [0.0, 0.0])
+            x += offset[0]
+            y += offset[1]
+            item["label_rect"] = (x, y, box_w, box_h)
+            
+            # Draw tail connecting to target position
+            ctx.set_source_rgba(red, green, blue, alpha)
+            ctx.set_line_width(2.0)
+            
+            # Target is the object being highlighted
+            tx, ty = target_pos if target_pos else (origin_x + box_w/2.0, origin_y + box_h/2.0)
+            
+            ctx.move_to(tx, ty)
+            
+            # Draw a nice clean curve that doesn't mess with the label text
+            ctrl1_x = tx
+            ctrl1_y = y + box_h/2.0
+            ctrl2_x = x + box_w/2.0
+            ctrl2_y = ty
+            ctx.curve_to(ctrl1_x, ctrl1_y, ctrl2_x, ctrl2_y, x + box_w/2.0, y + box_h/2.0)
+            ctx.stroke()
+
         # Draw blue bubble background
+
         ctx.set_source_rgba(red, green, blue, alpha)
         
         # Rounded rectangle

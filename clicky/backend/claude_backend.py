@@ -32,7 +32,8 @@ TERMINAL_KEYS = ("stop_reason", "total_cost_usd")
 DEFAULT_AGENT_TOOLS = [
     "Bash(clicky-shot:*)", "Bash(clicky-click:*)", "Bash(clicky-move:*)",
     "Bash(clicky-type:*)", "Bash(clicky-key:*)", "Bash(clicky-scroll:*)",
-    "Bash(clicky-point:*)", "Bash(clicky-say:*)", "Bash(clicky-spawn-agent:*)",
+    "Bash(clicky-scroll-shot:*)", "Bash(clicky-point:*)", "Bash(clicky-say:*)",
+    "Bash(clicky-spawn-agent:*)",
     "Read", "Glob", "Grep", "Edit", "Write",
 ]
 
@@ -88,11 +89,13 @@ class ClaudeBackend(Backend):
             argv += ["--permission-mode", backend.get("permission_mode", "dontAsk")]
             if self.system_prompt:
                 argv += ["--append-system-prompt", self.system_prompt]
-        model = backend.get(f"{mode}_model") or backend.get("model")
+        model = backend.get(f"{mode}_model") or backend.get("model") or backend.get("claude_model")
         if model:
             argv += ["--model", model]
         if backend.get("effort"):
             argv += ["--effort", backend["effort"]]
+        if backend.get("autocompact"):
+            argv += ["--autocompact", str(backend["autocompact"])]
         if backend.get("bare"):
             # --bare forces ANTHROPIC_API_KEY/apiKeyHelper auth and never reads
             # the OAuth/keychain login Clicky relies on. --safe-mode drops the
@@ -279,17 +282,26 @@ class ClaudeBackend(Backend):
                     on_event({"type": "status", "text": "thinking"})
                 elif kind == "result" or any(key in event for key in TERMINAL_KEYS):
                     cost = float(event.get("total_cost_usd") or 0.0)
+                    usage = event.get("usage") or {}
+                    # Deliberately excludes cache_read_input_tokens: those are
+                    # the accumulated conversation history replayed from cache,
+                    # not tokens this specific message added. Only what was
+                    # actually processed fresh this turn counts as "spent" here.
+                    in_tokens = int(usage.get("input_tokens") or 0) + \
+                        int(usage.get("cache_creation_input_tokens") or 0)
+                    out_tokens = int(usage.get("output_tokens") or 0)
                     if event.get("subtype") in ("error_during_execution", "error_max_turns"):
                         detail = (str(event.get("result") or event.get("error") or "").strip()
                                   or "; ".join(self._stderr_tail[-3:]))
                         return Reply("".join(chunks), ok=False,
                                      error=f"{event.get('subtype')}: {detail}"[:400],
-                                     cost_usd=cost)
+                                     cost_usd=cost, input_tokens=in_tokens, output_tokens=out_tokens)
                     # The conversation only exists on disk once a turn has run,
                     # so only now is it safe to rejoin it with --resume.
                     self._session_claimed = True
                     text = "".join(chunks) or str(event.get("result") or "")
-                    return Reply(text, cost_usd=cost, session_id=event.get("session_id", ""))
+                    return Reply(text, cost_usd=cost, session_id=event.get("session_id", ""),
+                                input_tokens=in_tokens, output_tokens=out_tokens)
         finally:
             self._busy = False
 

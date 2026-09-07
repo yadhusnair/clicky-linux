@@ -21,7 +21,7 @@ from . import __version__, memory, screen as screen_mod, sound, tools
 from .agents import AgentManager
 from .backend.factory import build_backend
 from .bridge import Bridge
-from .config import Config, ensure_dirs
+from .config import CACHE_HOME, Config, ensure_dirs
 from .control import DesktopControl
 from .mainloop import run_on_main
 from .protocol import (AGENT_SYSTEM_PROMPT, MarkerStream, TALK_SYSTEM_PROMPT,
@@ -73,6 +73,8 @@ class ClickyApp:
         self._last_shot: screen_mod.Shot | None = None
         self._busy = False
         self._generation = 0
+        self._last_activity = time.monotonic()
+        self._conversation_active = False
         self._notes: list[str] = []
         self._menu: Gtk.Window | None = None  # built lazily, reused after that
 
@@ -105,6 +107,7 @@ class ClickyApp:
 
         self._bind_hotkeys()
         self.backend.start()
+        GLib.timeout_add_seconds(60, self._check_idle_reset)
 
         if not self.cfg.get("ui.start_hidden", False):
             self.buddy.show_all()
@@ -281,6 +284,18 @@ class ClickyApp:
         self.chat.clear()
         self.chat.append("", "new conversation", "note")
         self.chat.set_status(self._status_line())
+        self._conversation_active = False
+
+    def _check_idle_reset(self) -> bool:
+        """Start a fresh conversation after a long enough silence, so an
+        all-day Clicky session doesn't keep resending an ever-growing
+        transcript on every turn. A no-op once the conversation is already
+        fresh, so this can tick forever without repeatedly resetting."""
+        minutes = self.cfg.get("backend.idle_reset_minutes", 30)
+        if minutes and self._conversation_active and not self._busy:
+            if time.monotonic() - self._last_activity >= minutes * 60:
+                self.reset_conversation()
+        return True
 
     # ------------------------------------------------------------------ worker
 
@@ -298,9 +313,13 @@ class ClickyApp:
     def _run_job(self, job: dict) -> None:
         generation = self._generation
         self._busy = True
+        self._last_activity = time.monotonic()
+        self._conversation_active = True
         mode = job.get("mode", "talk")
+        timing = {"start": time.monotonic()}
 
         text = self._job_text(job, generation)
+        timing["transcribed"] = time.monotonic()
         if text is None:
             return
         if job["kind"] == "voice":
@@ -330,9 +349,11 @@ class ClickyApp:
                 self._note("could not capture the screen"
                            + (" (Wayland blocks direct capture; install grim)"
                               if screen_mod.is_wayland() else ""))
+        timing["captured"] = time.monotonic()
 
         self.chat.set_status("thinking…")
         reply, streamed = self._converse(text, images, mode, shot, generation)
+        timing["replied"] = time.monotonic()
 
         if shot and not self.cfg.get("capture.keep_screenshots", False):
             screen_mod.cleanup(shot.path)
@@ -342,7 +363,7 @@ class ClickyApp:
             self._flash_error(generation)
             return
 
-        self._finish_turn(reply, streamed, shot, mode, generation)
+        self._finish_turn(reply, streamed, shot, mode, generation, timing)
 
     # ------------------------------------------------------------- turn helpers
 
@@ -423,7 +444,8 @@ class ClickyApp:
         state["spoke"] = state["spoke"] or speaker.spoke_anything
         return reply, state
 
-    def _finish_turn(self, reply, streamed: dict, shot, mode: str, generation: int) -> None:
+    def _finish_turn(self, reply, streamed: dict, shot, mode: str, generation: int,
+                     timing: dict | None = None) -> None:
         prose = streamed["prose"].strip()
         if not prose:
             active_shot = shot or self._last_shot
@@ -446,6 +468,27 @@ class ClickyApp:
         self.chat.set_status(self._status_line())
         self.bridge.publish("reply", text=prose, mode=mode, drew=streamed["drew"])
         print(f"clicky: reply {len(reply.text)} chars, drew={streamed['drew']}", flush=True)
+        if reply.input_tokens or reply.output_tokens or reply.cost_usd:
+            spend = (f"{reply.input_tokens + reply.output_tokens} tokens "
+                    f"({reply.input_tokens} in / {reply.output_tokens} out)")
+            if reply.cost_usd:
+                spend += f" · ${reply.cost_usd:.4f}"
+            print(f"clicky: {spend}", flush=True)
+            self.chat.append("", spend, "note")
+
+        if timing:
+            transcribe_s = timing["transcribed"] - timing["start"]
+            capture_s = timing["captured"] - timing["transcribed"]
+            model_s = timing["replied"] - timing["captured"]
+            pieces = []
+            if transcribe_s > 0.05:
+                pieces.append(f"transcribe {transcribe_s:.2f}s")
+            if capture_s > 0.05:
+                pieces.append(f"screenshot {capture_s:.2f}s")
+            pieces.append(f"model {model_s:.2f}s")
+            breakdown = f"{timing['replied'] - timing['start']:.2f}s to reply ({', '.join(pieces)})"
+            print(f"clicky: {breakdown}", flush=True)
+            self.chat.append("", breakdown, "note")
 
         if streamed["spoke"]:
             self._apply_state(generation, "speaking")
@@ -453,7 +496,6 @@ class ClickyApp:
                 self.tts.wait_until_quiet(timeout=180)
             else:
                 # Wait for the typewriter animation to finish
-                import time
                 while self.buddy._display_speech != self.buddy._target_speech:
                     time.sleep(0.1)
                 # Give the user time to read it (2s + 0.05s per character)
@@ -465,6 +507,7 @@ class ClickyApp:
         # Done showing whatever it pointed at -- go back to trailing the mouse.
         GLib.idle_add(self.buddy.resume_following)
         self._apply_state(generation, "idle")
+        self._last_activity = time.monotonic()
 
     def _flash_error(self, generation: int | None = None) -> None:
         if generation is None:
@@ -551,6 +594,41 @@ class ClickyApp:
     def bridge_screenshot(self, monitor=None):
         return self.capture_screen(monitor)
 
+    def bridge_scroll_capture(self, direction: str = "down", times: int = 3,
+                              horizontal: bool = False, monitor=None) -> dict | None:
+        """Scroll repeatedly, screenshotting each viewport, and stitch them into
+        one image -- for when a single screenshot doesn't show enough (a long
+        log, a tall page) and re-asking after every scroll would be wasteful."""
+        times = max(1, min(6, int(times or 3)))
+        amount = 5 if direction in ("down", "right") else -5
+
+        shots = []
+        first = self.capture_screen(monitor)
+        if first:
+            shots.append(first)
+        for _ in range(times):
+            self.control.scroll(amount, horizontal)
+            time.sleep(0.25)
+            shot = self.capture_screen(monitor)
+            if shot:
+                shots.append(shot)
+
+        if not shots:
+            return None
+        if len(shots) == 1:
+            return {"path": shots[0].path, "width": shots[0].width, "height": shots[0].height}
+
+        shots_dir = CACHE_HOME / "shots"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        out_path = shots_dir / f"scroll-{int(time.time() * 1000)}.png"
+        size = screen_mod.stitch([shot.path for shot in shots], str(out_path), horizontal=horizontal)
+        for shot in shots:
+            if not self.cfg.get("capture.keep_screenshots", False):
+                screen_mod.cleanup(shot.path)
+        if size is None:
+            return None
+        return {"path": str(out_path), "width": size[0], "height": size[1]}
+
     # ---------------------------------------------------------------- buddy UI
 
     def _open_settings(self) -> None:
@@ -599,6 +677,7 @@ class ClickyApp:
         control_state = "on" if (self.control_allowed() and self.control.available()) else "off"
         items = [
             ("Ask…", lambda: GLib.idle_add(self._open_chat)),
+            ("Show chat log", lambda: GLib.idle_add(self.chat.present_focused)),
             ("Look at my screen", lambda: self.ask_async(
                 "What am I looking at? Give me a brief summary.")),
             (None, None),

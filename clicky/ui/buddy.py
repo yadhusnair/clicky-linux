@@ -75,6 +75,18 @@ class Buddy(Gtk.Window):
         self.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
         self.stick()
 
+        # Bubble drag state
+        self._bubble_drag_offset = [0.0, 0.0]
+        self._is_dragging_bubble = False
+        self._drag_start_ptr = (0.0, 0.0)
+        self._drag_start_offset = [0.0, 0.0]
+        self._bubble_rect = None # (x, y, w, h)
+        
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
+        self.connect("button-press-event", self._on_button_press)
+        self.connect("motion-notify-event", self._on_motion)
+        self.connect("button-release-event", self._on_button_release)
+
         screen = self.get_screen()
         visual = screen.get_rgba_visual()
         if visual is not None:
@@ -88,7 +100,34 @@ class Buddy(Gtk.Window):
 
         self._reposition()
 
+
+    def _on_button_press(self, widget, event):
+        if self._bubble_rect and event.button == 1:
+            bx, by, bw, bh = self._bubble_rect
+            if bx <= event.x <= bx + bw and by <= event.y <= by + bh:
+                self._is_dragging_bubble = True
+                self._drag_start_ptr = (event.x, event.y)
+                self._drag_start_offset = list(self._bubble_drag_offset)
+                return True
+        return False
+
+    def _on_motion(self, widget, event):
+        if self._is_dragging_bubble:
+            dx = event.x - self._drag_start_ptr[0]
+            dy = event.y - self._drag_start_ptr[1]
+            self._bubble_drag_offset[0] = self._drag_start_offset[0] + dx
+            self._bubble_drag_offset[1] = self._drag_start_offset[1] + dy
+            return True
+        return False
+
+    def _on_button_release(self, widget, event):
+        if event.button == 1 and self._is_dragging_bubble:
+            self._is_dragging_bubble = False
+            return True
+        return False
+
     # ----------------------------------------------------------------- public
+
 
     def set_speech(self, text: str) -> None:
         if not text:
@@ -116,7 +155,13 @@ class Buddy(Gtk.Window):
         if not hasattr(self, '_travel_queue'):
             self._travel_queue = []
             
+
+        if not self._is_dragging_bubble:
+            self._bubble_drag_offset[0] += (0.0 - self._bubble_drag_offset[0]) * 0.15
+            self._bubble_drag_offset[1] += (0.0 - self._bubble_drag_offset[1]) * 0.15
+            
         if self._travel_to is not None:
+
             self._travel_queue.append((float(x), float(y), duration))
             return
             
@@ -172,7 +217,13 @@ class Buddy(Gtk.Window):
         return float(x), float(y)
 
     def _tick(self) -> bool:
+
+        if not self._is_dragging_bubble:
+            self._bubble_drag_offset[0] += (0.0 - self._bubble_drag_offset[0]) * 0.15
+            self._bubble_drag_offset[1] += (0.0 - self._bubble_drag_offset[1]) * 0.15
+            
         if self._travel_to is not None:
+
             elapsed = time.monotonic() - self._travel_start
             t = max(0.0, min(1.0, elapsed / self._travel_duration))
             eased = t * t * (3.0 - 2.0 * t)  # smoothstep: 0 velocity at both ends, peak at t=0.5
@@ -200,14 +251,26 @@ class Buddy(Gtk.Window):
         elif self._following:
             target = self._pointer()
             if target is not None:
-                offset_x, offset_y = self.cfg.get("ui.companion_offset") or [60, 70]
+                offset_x, offset_y = self.cfg.get("ui.companion_offset") or [100, 110]
                 tx = target[0] + offset_x
                 ty = target[1] + offset_y
                 if self._pos is None:
                     self._pos = (tx, ty)
                 else:
+                    if not hasattr(self, '_vel'):
+                        self._vel = [0.0, 0.0]
                     px, py = self._pos
-                    self._pos = (px + (tx - px) * FOLLOW_SPEED, py + (ty - py) * FOLLOW_SPEED)
+                    # Fun elastic spring physics!
+                    tension = 0.12
+                    friction = 0.35
+                    
+                    ax = (tx - px) * tension
+                    ay = (ty - py) * tension
+                    
+                    self._vel[0] = (self._vel[0] + ax) * (1.0 - friction)
+                    self._vel[1] = (self._vel[1] + ay) * (1.0 - friction)
+                    
+                    self._pos = (px + self._vel[0], py + self._vel[1])
         # An override-redirect window is never restacked by the window manager,
         # so anything mapped after it (a new terminal, a focused app) would
         # otherwise bury it. Keep it pinned to the very top of the stack.
@@ -256,35 +319,22 @@ class Buddy(Gtk.Window):
 
         # The user's video showed a glowing red dot instead of an arrow or triangle.
         
-        # --- Trail Animation ---
-        self._history = getattr(self, '_history', [])
-        now = time.monotonic()
-        # Only add to history if we moved a bit, to prevent clutter when still
-        if not self._history or ((x - self._history[-1][0])**2 + (y - self._history[-1][1])**2) > 4:
-            self._history.append((x, y, now))
-        # Keep only the last 0.3 seconds
-        self._history = [(hx, hy, ht) for hx, hy, ht in self._history if now - ht < 0.3 and now - ht >= 0]
-        
-        ctx.save()
-        for i, (hx, hy, ht) in enumerate(self._history):
-            age = max(0.0, now - ht)
-            alpha = max(0.0, 1.0 - (age / 0.3))
-            size = 3.0 + 3.0 * alpha
-            ctx.set_source_rgba(red, green, blue, alpha * 0.4)
-            ctx.arc(hx, hy, size, 0, 2 * math.pi)
-            ctx.fill()
-        ctx.restore()
-        # -----------------------
+        # Trail animation removed as requested
 
         ctx.save()
         ctx.translate(x, y)
         ctx.scale(scale * breathe, scale * breathe)
 
-        if self.state in ("thinking", "agent"):
-            self._draw_spinner(ctx, elapsed)
 
-        # Glowing vibrant blue triangle cursor
-        red, green, blue = 0.1, 0.5, 1.0
+        # Glowing vibrant cursor
+        if self.state == "agent":
+            red, green, blue = 1.0, 0.2, 0.2
+        else:
+            red, green, blue = 0.1, 0.5, 1.0
+
+        if self.state in ("thinking", "agent"):
+            self._draw_spinner(ctx, elapsed, red, green, blue)
+
         
         # Red equilateral triangle cursor pointing top-left
         ctx.rotate(math.radians(-45 + self._bank))
@@ -296,13 +346,7 @@ class Buddy(Gtk.Window):
             ctx.line_to(6 * scale_factor, 10.39 * scale_factor)
             ctx.close_path()
             
-        # Outer glow
-        ctx.save()
-        for i in range(3):
-            path_triangle(1.0 + i * 0.4)
-            ctx.set_source_rgba(red, green, blue, 0.15 - i * 0.04)
-            ctx.fill()
-        ctx.restore()
+
 
         # Triangle body
         path_triangle(1.0)
@@ -320,7 +364,7 @@ class Buddy(Gtk.Window):
             layout.set_text(self._display_speech, -1)
             layout.set_width(450 * Pango.SCALE)
             layout.set_wrap(Pango.WrapMode.WORD_CHAR)
-            font_desc = Pango.FontDescription("-apple-system, BlinkMacSystemFont, 'SF Pro', sans-serif 11")
+            font_desc = Pango.FontDescription("-apple-system, BlinkMacSystemFont, 'SF Pro', sans-serif Bold 11")
             layout.set_font_description(font_desc)
             
             w, h = layout.get_pixel_size()
@@ -375,8 +419,29 @@ class Buddy(Gtk.Window):
                 if not overlaps(ccx, ccy):
                     bx, by = ccx, ccy
                     break
-            # Draw blue bubble background
+                    
+            # Apply drag offset
+            bx += self._bubble_drag_offset[0]
+            by += self._bubble_drag_offset[1]
+            
+            self._bubble_rect = (bx, by, bubble_w, bubble_h)
+            
+            # Draw tail
             ctx.set_source_rgba(red, green, blue, 1.0)
+            ctx.set_line_width(2.0)
+            ctx.move_to(x, y)
+            
+            # Curve from cursor to center of bubble
+            ctrl1_x = x
+            ctrl1_y = by + bubble_h/2
+            ctrl2_x = bx + bubble_w/2
+            ctrl2_y = y
+            ctx.curve_to(ctrl1_x, ctrl1_y, ctrl2_x, ctrl2_y, bx + bubble_w/2, by + bubble_h/2)
+            ctx.stroke()
+
+            # Draw blue/red bubble background
+            ctx.set_source_rgba(red, green, blue, 1.0)
+
             
             # Rounded rectangle
             radius = 12.0
@@ -393,6 +458,18 @@ class Buddy(Gtk.Window):
             ctx.move_to(bx + pad_x, by + pad_y)
             PangoCairo.show_layout(ctx, layout)
             ctx.restore()
+            
+        # Update click region to ONLY include bubble if present
+        try:
+            region = cairo.Region()
+            if self._display_speech and self._bubble_rect:
+                bx, by, bw, bh = self._bubble_rect
+                rect = cairo.RectangleInt(int(bx), int(by), int(bw), int(bh))
+                region.union(cairo.Region(rect))
+            self.input_shape_combine_region(region)
+        except Exception:
+            pass
+
         
         # Listening indicator inline next to the cursor
         if self.state == "listening":
@@ -400,40 +477,31 @@ class Buddy(Gtk.Window):
 
         return False
 
-    def _draw_spinner(self, ctx, elapsed: float) -> None:
-        # Pixel loading bar — active while thinking/agent
+    def _draw_spinner(self, ctx, elapsed: float, red, green, blue) -> None:
         ctx.save()
         
-        box_size = 4.0
-        spacing = 6.0
-        num_boxes = 5
+        # Position slightly below and right of the cursor tip
+        cx, cy = 18, 18
+        radius = 8.0
         
-        # Positioned slightly below and right of the cursor
-        cx, cy = 12, 18
+        # Base faint ring
+        ctx.set_source_rgba(red, green, blue, 0.2)
+        ctx.set_line_width(2.5)
+        ctx.arc(cx, cy, radius, 0, 2 * 3.14159)
+        ctx.stroke()
         
-        # Animate a bouncing/sliding active block
-        cycle = (elapsed * 4.0) % (num_boxes * 2 - 2)
-        active_idx = int(cycle)
-        if active_idx >= num_boxes:
-            active_idx = (num_boxes * 2 - 2) - active_idx
-            
-        for i in range(num_boxes):
-            bx2 = cx + i * spacing
-            by2 = cy
-            
-            if i == active_idx:
-                ctx.set_source_rgba(1.0, 0.2, 0.2, 1.0) # Active red
-            else:
-                ctx.set_source_rgba(1.0, 0.2, 0.2, 0.3) # Dim red
-            
-            # Draw as diamonds
-            ctx.move_to(bx2 + box_size/2, by2)
-            ctx.line_to(bx2 + box_size, by2 + box_size/2)
-            ctx.line_to(bx2 + box_size/2, by2 + box_size)
-            ctx.line_to(bx2, by2 + box_size/2)
-            ctx.close_path()
-            ctx.fill()
-            
+        # Spinning colored arc
+        speed = 6.0
+        angle = (elapsed * speed) % (2 * 3.14159)
+        
+        # The arc length pulses for a modern organic feel
+        arc_length = 3.14159 * 0.5 + 3.14159 * 0.25 * __import__("math").sin(elapsed * 4.0)
+        
+        ctx.set_source_rgba(red, green, blue, 0.9)
+        ctx.arc(cx, cy, radius, angle, angle + arc_length)
+        ctx.set_line_cap(__import__("cairo").LINE_CAP_ROUND)
+        ctx.stroke()
+        
         ctx.restore()
 
     def _draw_listening_bars(self, ctx, elapsed: float, anchor_x: float, anchor_y: float) -> None:

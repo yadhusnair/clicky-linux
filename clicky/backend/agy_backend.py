@@ -1,19 +1,34 @@
-"""`agy` CLI backend.
+"""Persistent `agy` CLI session.
 
-agy is single-shot, so continuity comes from `--continue` / `--conversation`
-rather than a held-open pipe. Each turn is a fresh process that rejoins the same
-conversation. Screenshots are passed as file paths for agy to read.
+Despite what the name once implied, agy is not actually single-shot: it
+supports the same bidirectional `--input-format stream-json --output-format
+stream-json` mode Clicky already uses for `claude`, and holding one process
+open across turns gets the same prompt-cache reuse (confirmed live: a second
+turn on the same process reread the first turn's context from cache instead
+of reprocessing it, and answered correctly from it). The previous
+implementation reconnected via `--continue`/`--conversation` and paid full
+process-spawn and cold-context cost on every single turn -- this is what made
+Clicky feel much slower on agy than the same CLI does kept open in a
+terminal. Screenshots are still passed as file paths for agy to read, same
+as before.
+
+agy's event schema differs from claude's: input lines use `"event": "user"`
+(not `"type"`), and streamed output arrives as `step_update` events with a
+`text_delta` field rather than `stream_event`/`assistant` blocks.
 """
 
 from __future__ import annotations
 
 import json
+import queue
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Iterable
 
 from .base import Backend, EventSink, Reply
+from ..config import CACHE_HOME
 
 
 class AgyBackend(Backend):
@@ -23,56 +38,131 @@ class AgyBackend(Backend):
         self.cfg = cfg
         self.system_prompt = system_prompt
         self.agent_system_prompt = agent_system_prompt
-        self.conversation_id = ""
-        self._first_turn = True
-        self._busy = False
         self._proc: subprocess.Popen | None = None
+        self._events: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
-
-    def start(self) -> None:
-        return
-
-    def stop(self) -> None:
-        self.interrupt()
-
-    def reset(self) -> None:
-        self.conversation_id = ""
+        self._busy = False
+        self._mode = "talk"
+        self._stderr_tail: list[str] = []
+        self._generation = 0
         self._first_turn = True
+        self.conversation_id = ""
 
-    def interrupt(self) -> None:
-        with self._lock:
-            proc, self._proc = self._proc, None
-        if proc and proc.poll() is None:
-            proc.kill()
+    # ---------------------------------------------------------------- process
 
-    @property
-    def busy(self) -> bool:
-        return self._busy
-
-    def _argv(self, mode: str, prompt: str, extra_dirs: Iterable[str] = ()) -> list[str]:
+    def _argv(self, mode: str) -> list[str]:
         backend = self.cfg.get("backend", {})
-        # `-p` consumes the very next argument as the prompt, so it goes first.
-        argv = ["agy", "-p", prompt, "--output-format", "json", "--disable-slash-commands"]
-        if self.conversation_id:
-            argv += ["--conversation", self.conversation_id]
-        elif not self._first_turn:
-            argv += ["--continue"]
-        model = backend.get(f"{mode}_model") or backend.get("model")
+        # `-p` consumes the very next argument as the prompt; the real message
+        # goes over stdin in stream-json mode, so it gets an empty one.
+        argv = ["agy", "-p", "", "--input-format", "stream-json",
+                "--output-format", "stream-json", "--disable-slash-commands"]
+        model = backend.get(f"{mode}_model") or backend.get("model") or backend.get("agy_model")
         if model:
             argv += ["--model", model]
         if backend.get("effort") in ("low", "medium", "high"):
             argv += ["--effort", backend["effort"]]
         # agy cannot prompt for permission in print mode, so an unapproved tool
-        # call is auto-denied and the turn comes back empty. Talk mode runs
-        # sandboxed; agent mode auto-approves so it can actually do the work.
+        # call is auto-denied. Talk mode runs sandboxed; agent mode auto-approves
+        # so it can actually do the work.
         if mode == "agent":
             argv += ["--dangerously-skip-permissions"]
         elif backend.get("agy_sandbox_talk", True):
             argv += ["--sandbox"]
-        for extra_dir in list(backend.get("add_dirs") or []) + list(extra_dirs):
+        # Screenshots always land here; add it once up front rather than trying
+        # to widen a running process's allowed directories mid-session.
+        argv += ["--add-dir", str(CACHE_HOME / "shots")]
+        for extra_dir in backend.get("add_dirs") or []:
             argv += ["--add-dir", extra_dir]
         argv += list(backend.get("extra_args") or [])
         return argv
+
+    def start(self) -> None:
+        with self._lock:
+            if self._proc and self._proc.poll() is None:
+                return
+            workdir = self.cfg.get("backend", {}).get("workdir") or str(Path.home())
+            self._generation += 1
+            generation = self._generation
+            self._drain()
+            self._stderr_tail = []
+            self._first_turn = True
+            self._proc = subprocess.Popen(
+                self._argv(self._mode),
+                cwd=workdir,
+                env=self.env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            proc = self._proc
+        threading.Thread(target=self._read_stdout, args=(proc, generation),
+                         daemon=True, name="clicky-agy-out").start()
+        threading.Thread(target=self._read_stderr, args=(proc,),
+                         daemon=True, name="clicky-agy-err").start()
+
+    def stop(self) -> None:
+        with self._lock:
+            proc, self._proc = self._proc, None
+            self._generation += 1
+            self._drain()
+        if not proc:
+            return
+        try:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def reset(self) -> None:
+        self.stop()
+        self.conversation_id = ""
+        self.start()
+
+    def interrupt(self) -> None:
+        """stream-json has no mid-turn cancel, so drop the process and reconnect."""
+        self.stop()
+        self.start()
+
+    @property
+    def busy(self) -> bool:
+        return self._busy
+
+    def _drain(self) -> None:
+        while True:
+            try:
+                self._events.get_nowait()
+            except queue.Empty:
+                return
+
+    # ------------------------------------------------------------------ pumps
+
+    def _read_stdout(self, proc: subprocess.Popen, generation: int) -> None:
+        if not proc.stdout:
+            return
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                self._events.put((generation, json.loads(line)))
+            except ValueError:
+                continue
+        self._events.put((generation, {"event": "__eof__"}))
+
+    def _read_stderr(self, proc: subprocess.Popen) -> None:
+        if not proc.stderr:
+            return
+        for line in proc.stderr:
+            self._stderr_tail.append(line.rstrip())
+            del self._stderr_tail[:-20]
+
+    # ------------------------------------------------------------------- turn
 
     def ask(
         self,
@@ -81,83 +171,101 @@ class AgyBackend(Backend):
         mode: str = "talk",
         on_event: EventSink | None = None,
     ) -> Reply:
-        # agy has no --append-system-prompt, so the contract rides in the prompt
-        # on the opening turn and is carried by the conversation afterwards.
+        if mode != self._mode:
+            # Agent mode needs different permissions, so it needs its own process.
+            self._mode = mode
+            self.stop()
+        self.start()
+        with self._lock:
+            proc = self._proc
+            generation = self._generation
+        if not proc or not proc.stdin:
+            return Reply("", ok=False, error="agy CLI did not start")
+
+        # agy has no --append-system-prompt, so the contract rides in the
+        # prompt on the opening turn of each process and is carried by the
+        # conversation afterwards.
         preamble = ""
         if self._first_turn:
             preamble = (self.agent_system_prompt if mode == "agent" else self.system_prompt).strip()
             if preamble:
                 preamble += "\n\n---\n\n"
+            self._first_turn = False
 
         shots = [str(Path(p).expanduser()) for p in images if Path(p).expanduser().is_file()]
-        # Screenshots live in ~/.cache, outside the working directory, and the
-        # sandbox will not read them unless the directory is in the workspace.
-        shot_dirs = sorted({str(Path(p).parent) for p in shots})
         if shots:
             listing = "\n".join(f"- {p}" for p in shots)
             text = f"Read this screenshot of the user's screen first:\n{listing}\n\n{text}"
 
-        prompt = preamble + text
-        backend = self.cfg.get("backend", {})
-        timeout = float(backend.get("turn_timeout_sec", 300))
-        workdir = backend.get("workdir") or str(Path.home())
-
-        if on_event:
-            on_event({"type": "status", "text": "thinking"})
-
+        payload = {"event": "user", "message": {"role": "user",
+                  "content": [{"type": "text", "text": preamble + text}]}}
         self._busy = True
         try:
-            with self._lock:
-                self._proc = subprocess.Popen(
-                    self._argv(mode, prompt, extra_dirs=shot_dirs),
-                    cwd=workdir,
-                    env=self.env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-                proc = self._proc
-            try:
-                stdout, stderr = proc.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                return Reply("", ok=False, error="turn timed out")
-        except FileNotFoundError:
-            return Reply("", ok=False, error="agy CLI not found on PATH")
+            proc.stdin.write(json.dumps(payload) + "\n")
+            proc.stdin.flush()
+        except (BrokenPipeError, ValueError) as exc:
+            self._busy = False
+            return Reply("", ok=False, error=f"lost the agy session: {exc}")
+
+        return self._collect(on_event, generation)
+
+    def _collect(self, on_event: EventSink | None, generation: int) -> Reply:
+        timeout = float(self.cfg.get("backend", {}).get("turn_timeout_sec", 300))
+        deadline = time.monotonic() + timeout
+        chunks: list[str] = []
+
+        def emit(piece: str) -> None:
+            if not piece:
+                return
+            chunks.append(piece)
+            if on_event:
+                on_event({"type": "delta", "text": piece})
+
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return Reply("".join(chunks), ok=False, error="turn timed out")
+                try:
+                    event_generation, event = self._events.get(timeout=min(0.5, remaining))
+                except queue.Empty:
+                    continue
+                if event_generation != generation:
+                    continue  # left over from a session we already replaced
+
+                kind = event.get("event")
+                if kind == "__eof__":
+                    tail = "; ".join(self._stderr_tail[-3:])
+                    return Reply("".join(chunks), ok=False, error=tail or "agy session ended")
+
+                if kind == "init":
+                    self.conversation_id = str(event.get("conversation_id") or self.conversation_id)
+                    if on_event:
+                        on_event({"type": "status", "text": "thinking"})
+                elif kind == "step_update":
+                    update = event.get("step_update") or {}
+                    if update.get("step_type") == "agent_response":
+                        emit(str(update.get("text_delta") or ""))
+                elif kind == "result":
+                    result = event.get("result") or {}
+                    self.conversation_id = str(result.get("conversation_id") or self.conversation_id)
+                    usage = result.get("usage") or {}
+                    in_tokens = int(usage.get("input_tokens") or 0)
+                    out_tokens = int(usage.get("output_tokens") or 0)
+                    status = str(result.get("status") or "SUCCESS").upper()
+                    if status not in ("SUCCESS", "OK"):
+                        return Reply("".join(chunks), ok=False,
+                                     error=str(result.get("error") or status)[:400],
+                                     input_tokens=in_tokens, output_tokens=out_tokens)
+                    text = "".join(chunks) or str(result.get("response") or "")
+                    if not text.strip():
+                        # agy reports SUCCESS even when a denied tool left it with
+                        # nothing to say, so an empty response is still a failure.
+                        return Reply("", ok=False,
+                                     error=(("; ".join(self._stderr_tail[-3:])) or
+                                            "agy returned an empty response; a tool "
+                                            "it needed was probably denied")[:300])
+                    return Reply(text, session_id=self.conversation_id,
+                                input_tokens=in_tokens, output_tokens=out_tokens)
         finally:
             self._busy = False
-            with self._lock:
-                self._proc = None
-
-        self._first_turn = False
-        return self._parse(stdout, stderr)
-
-    def _parse(self, stdout: str, stderr: str) -> Reply:
-        stdout = (stdout or "").strip()
-        if not stdout:
-            return Reply("", ok=False, error=(stderr or "agy returned nothing").strip()[:400])
-        try:
-            payload = json.loads(stdout)
-        except ValueError:
-            return Reply(stdout)  # plain-text fallback
-
-        for key in ("conversation_id", "session_id", "conversationId"):
-            if payload.get(key):
-                self.conversation_id = str(payload[key])
-                break
-
-        status = str(payload.get("status", "SUCCESS")).upper()
-        text = payload.get("response") or payload.get("result") or payload.get("text") or ""
-        if not text and isinstance(payload.get("structured_output"), dict):
-            text = json.dumps(payload["structured_output"])
-        if status not in ("SUCCESS", "OK", ""):
-            return Reply(str(text), ok=False, error=str(payload.get("error") or status))
-        if not str(text).strip():
-            # agy reports SUCCESS even when a denied tool left it with nothing
-            # to say, so an empty response has to be treated as a failure.
-            return Reply("", ok=False,
-                         error=(stderr.strip() or "agy returned an empty response; "
-                                "a tool it needed was probably denied")[:300])
-        return Reply(str(text), cost_usd=float(payload.get("total_cost_usd") or 0.0),
-                     session_id=self.conversation_id)

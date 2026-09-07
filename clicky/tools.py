@@ -11,6 +11,7 @@ on the main thread.
     clicky-type "hello"             type text into the focused window
     clicky-key ctrl+s               press a chord
     clicky-scroll -5                scroll up 5 notches (--horizontal)
+    clicky-scroll-shot               scroll + screenshot repeatedly, stitched into one image
     clicky-point 820 460 "Save"     draw Clicky's arrow at a point
     clicky-say "done"               speak a line
 """
@@ -142,6 +143,16 @@ SHIMS = {
         "flags": {"horizontal": "bool"},
         "usage": "clicky-scroll N [--horizontal]\n"
                  "  Positive scrolls down or right, negative up or left.",
+    },
+    "clicky-scroll-shot": {
+        "route": "/control/scroll_capture",
+        "positional": [],
+        "flags": {"direction": "str", "times": "int", "horizontal": "bool", "monitor": "str"},
+        "usage": "clicky-scroll-shot [--direction down|up] [--times 3] [--horizontal] [--monitor focused]\n"
+                 "  Only when one clicky-shot genuinely isn't enough to see what you need\n"
+                 "  (a long log, a tall page): scrolls repeatedly, screenshots each\n"
+                 "  viewport, and stitches them into one image. Prints its path -- read\n"
+                 "  that file, don't call clicky-shot again for the same content.",
     },
     "clicky-point": {
         "route": "/cursor",

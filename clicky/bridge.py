@@ -326,6 +326,13 @@ class _Handler(BaseHTTPRequestHandler):
                              int(payload.get("amount") or 0),
                              bool(payload.get("horizontal")))
 
+    def _route_control_scroll_capture(self, app, payload: dict):
+        return self._control(app, app.bridge_scroll_capture,
+                             str(payload.get("direction") or "down"),
+                             int(payload.get("times") or 3),
+                             bool(payload.get("horizontal")),
+                             payload.get("monitor"))
+
     def _route_control_pointer(self, app, _payload: dict):
         def read():
             x, y = app.control.pointer_position()
