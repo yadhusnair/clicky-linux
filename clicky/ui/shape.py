@@ -83,6 +83,15 @@ def items_region(items: list[dict], origin: tuple[int, int],
         elif kind == "circle":
             r = item.get("w", 0)
             add(x - r - 20, y - r - 50, 2 * r + 40, 2 * r + 70)
+        elif kind == "poly":
+            points = item.get("points") or [(item["x"] + ox, item["y"] + oy)]
+            xs = [p[0] - ox for p in points]
+            ys = [p[1] - oy for p in points]
+            pad = 40
+            label = item.get("label") or ""
+            extra = 60 if label else 0
+            add(min(xs) - pad, min(ys) - pad - extra, max(xs) - min(xs) + 2 * pad,
+                max(ys) - min(ys) + 2 * pad + extra)
         elif kind == "text":
             label = item.get("label") or ""
             add(x - 20, y - 40, 60 + 11 * len(label), 80)

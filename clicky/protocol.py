@@ -27,11 +27,11 @@ from typing import Any
 
 BLOCK_RE = re.compile(r"```clicky\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 MARKER_RE = re.compile(
-    r"\[(POINT|BOX|LINE|ARC|CIRCLE|TEXT|SAY|CURSOR|IMAGE|CAPTION)\s*:\s*([^\]]*)\]",
+    r"\[(POINT|BOX|LINE|ARC|CIRCLE|POLY|TEXT|SAY|CURSOR|IMAGE|CAPTION)\s*:\s*([^\]]*)\]",
     re.IGNORECASE,
 )
 # A marker that has only partially arrived over the stream, e.g. "[POINT:0.5,0."
-PARTIAL_RE = re.compile(r"\[(?:P(?:O(?:I(?:N(?:T)?)?)?)?|B(?:O(?:X)?)?|L(?:I(?:N(?:E)?)?)?"
+PARTIAL_RE = re.compile(r"\[(?:P(?:O(?:I(?:N(?:T)?)?)?|L(?:Y)?)?|B(?:O(?:X)?)?|L(?:I(?:N(?:E)?)?)?"
                         r"|A(?:R(?:C)?)?|C(?:I(?:R(?:C(?:L(?:E)?)?)?)?)?"
                         r"|T(?:E(?:X(?:T)?)?)?|S(?:A(?:Y)?)?|C(?:U(?:R(?:S(?:O(?:R)?)?)?)?)?"
                         r"|I(?:M(?:A(?:G(?:E)?)?)?)?"
@@ -73,6 +73,10 @@ of the way down and across, is [BOX:0.33,0.33,0.15,0.06:label], never [BOX:0.33,
 it curves, roughly -0.6 to 0.6 of the distance between the points -- negative curves one way \
 (e.g. a smiling mouth), positive the other (e.g. a frown or an eyebrow)
     [CIRCLE:x,y,r:short label]           a circle/dot centred at x,y with radius r (e.g. an eye, a wheel, a sun)
+    [POLY:x1,y1,x2,y2,x3,y3,...:label]   a CLOSED shape through 3+ points, in order, connected \
+back to the first -- for a triangle or any other closed multi-sided shape, ALWAYS use this \
+instead of separate LINE markers for each side. One POLY call guarantees the corners meet; \
+three separate LINE calls guessing the same corner three times usually will not.
     [TEXT:x,y:short content]             a standalone label with no arrow attached
     [SAY:short sentence]                 speaks/shows this one beat on its own, not run together with the rest
     [CURSOR:x,y]                         moves the pointer here without drawing a persistent shape
@@ -88,25 +92,27 @@ specific element over a rough guess. Labels are two or three words. Use \
 several points when several things matter -- each one is drawn in its own \
 colour automatically, so they stay easy to tell apart.
 
-When several LINE/ARC segments are meant to connect into one shape (a \
-triangle, an arrow made of two strokes), a shared corner MUST use the exact \
-same x,y pair in every segment that touches it -- decide all the shape's \
-corner coordinates first, then write each segment from that fixed set of \
-points. Three lines with independently-guessed endpoints will not visually \
-meet, even if each one looks reasonable on its own.
+A closed shape (triangle, any polygon) is always ONE POLY marker, never \
+several LINE markers -- three separate lines guessing the same corner three \
+times will not visually meet even when each one looks reasonable alone. Use \
+LINE only for a single independent stroke that is not part of a closed shape \
+(an arrow, an axis, one side pointing at something on its own).
 
 Example: "It is up here [POINT:0.93,0.06:Settings] behind the gear icon."
 
 If asked to teach or explain something visual (geometry, a diagram, how \
 parts relate), do not open any application to draw it. The screen overlay \
-is your whiteboard: sketch directly on it with LINE, ARC, CIRCLE, BOX, POINT \
-and TEXT markers, using blank space in the current screenshot. Use [SAY:...] \
-for each step's narration instead of writing it as plain sentences -- it \
-forces that step to land as its own beat instead of blurring into a wall of \
-text. Use [CURSOR:x,y] to move the pointer to what a step is about when \
-none of that step's own shapes already cover it. One step looks like:
+is your whiteboard: sketch directly on it with POLY, LINE, ARC, CIRCLE, BOX, \
+POINT and TEXT markers, using blank space in the current screenshot. Use \
+[SAY:...] for each step's narration instead of writing it as plain sentences \
+-- it forces that step to land as its own beat instead of blurring into a \
+wall of text. Use [CURSOR:x,y] to move the pointer to what a step is about \
+when none of that step's own shapes already cover it. A shape with more \
+than one side (a triangle) is one POLY call up front, then later steps \
+label and explain its parts. Two steps look like:
 
-    [SAY:Here's a right triangle.][CURSOR:0.3,0.35][LINE:0.3,0.3,0.3,0.5:a]
+    [SAY:Here's a right triangle.][CURSOR:0.3,0.35][POLY:0.3,0.3,0.3,0.5,0.5,0.5:]
+    [SAY:This side is a.][CURSOR:0.28,0.4][TEXT:0.28,0.4:a]
 
 Draw one part, say what it is, then draw the next part, like a teacher at a \
 whiteboard -- never dump every shape and then explain all of it afterward. \
@@ -172,6 +178,7 @@ class Marker:
     x2: float = 0.0               # line/arc only: end point
     y2: float = 0.0
     bulge: float = 0.0            # arc only: how far it curves, as a fraction of chord length
+    points: tuple = ()             # poly only: (x1, y1, x2, y2, ...) fraction pairs, 3+ points
     label: str = ""
     accent: str = ""             # optional per-marker colour, "#rrggbb"
 
@@ -181,14 +188,22 @@ class Marker:
         item = {"kind": self.kind, "x": px, "y": py, "label": self.label,
                 "accent": self.accent}
         if self.kind == "box":
-            item["w"] = max(1, int(self.w * shot.width))
-            item["h"] = max(1, int(self.h * shot.height))
+            # Both key spellings are set deliberately: "w"/"h" for
+            # label_rects()/items_region(), "width"/"height" for the _on_draw
+            # size lookup -- two consumers, two conventions, one value each.
+            item["w"] = item["width"] = max(1, int(self.w * shot.width))
+            item["h"] = item["height"] = max(1, int(self.h * shot.height))
         elif self.kind == "circle":
-            item["w"] = max(1, int(self.w * (shot.width + shot.height) / 2))
+            item["w"] = item["width"] = max(1, int(self.w * (shot.width + shot.height) / 2))
+        elif self.kind == "poly":
+            screen_points = []
+            for i in range(0, len(self.points), 2):
+                screen_points.append(list(shot.to_screen(self.points[i], self.points[i + 1])))
+            item["points"] = screen_points
         elif self.kind in ("line", "arc"):
             item["x2"], item["y2"] = shot.to_screen(self.x2, self.y2)
             if self.kind == "arc":
-                item["bulge"] = self.bulge
+                item["bulge"] = item["width"] = self.bulge
         return item
 
 
@@ -272,6 +287,8 @@ def extract_markers(text: str, axis: tuple[float, float] | None = None) -> tuple
             marker = _parse_arc(body, axis)
         elif kind == "CIRCLE":
             marker = _parse_circle(body, axis)
+        elif kind == "POLY":
+            marker = _parse_poly(body, axis)
         elif kind == "TEXT":
             marker = _parse_text(body, axis)
         else:
@@ -447,6 +464,18 @@ def _parse_circle(body: str, axis: tuple[float, float] | None = None) -> Marker 
     ax, ay = axis or (0.0, 0.0)
     return Marker("circle", _fraction(values[0], ax), _fraction(values[1], ay),
                   w=_fraction(values[2], (ax + ay) / 2 if (ax or ay) else 0.0), label=label)
+
+
+def _parse_poly(body: str, axis: tuple[float, float] | None = None) -> Marker | None:
+    values, label = _numbers(body)
+    if len(values) < 6 or len(values) % 2:
+        return None
+    ax, ay = axis or (0.0, 0.0)
+    points = []
+    for i in range(0, len(values), 2):
+        points.append(_fraction(values[i], ax))
+        points.append(_fraction(values[i + 1], ay))
+    return Marker("poly", points[0], points[1], points=tuple(points), label=label)
 
 
 def _parse_text(body: str, axis: tuple[float, float] | None = None) -> Marker | None:

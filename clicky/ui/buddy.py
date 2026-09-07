@@ -65,6 +65,9 @@ class Buddy(Gtk.Window):
         self._bank = 0.0                 # degrees, subtle lean while travelling
         self._obstacles = lambda: []     # callable -> [(x, y, w, h)] in absolute screen px to avoid
 
+        self._current_angle = -3.0 * 3.14159 / 4.0
+        self._jump_scale = 1.0
+
         self.set_app_paintable(True)
         self.set_decorated(False)
         self.set_keep_above(True)
@@ -176,6 +179,16 @@ class Buddy(Gtk.Window):
         that the speech bubble should not be drawn on top of."""
         self._obstacles = fn
 
+    def bubble_rect(self) -> tuple[float, float, float, float] | None:
+        """The current speech-bubble's (x, y, w, h) in absolute screen
+        pixels, or None while no bubble is showing -- lets the drawing
+        overlay nudge a persistent label sideways instead of overlapping it."""
+        if not self._display_speech or not self._bubble_rect:
+            return None
+        ox, oy = self._origin
+        bx, by, bw, bh = self._bubble_rect
+        return (bx + ox, by + oy, bw, bh)
+
     def resume_following(self) -> None:
         self._following = True
         self._travel_to = None
@@ -268,9 +281,26 @@ class Buddy(Gtk.Window):
                     ay = (ty - py) * tension
                     
                     self._vel[0] = (self._vel[0] + ax) * (1.0 - friction)
+                    self._vel[0] = (self._vel[0] + ax) * (1.0 - friction)
                     self._vel[1] = (self._vel[1] + ay) * (1.0 - friction)
                     
                     self._pos = (px + self._vel[0], py + self._vel[1])
+
+                    # Calculate rotation and jump
+                    mag = (self._vel[0]**2 + self._vel[1]**2)**0.5
+                    if mag > 3.0:
+                        target_angle = __import__("math").atan2(self._vel[1], self._vel[0])
+                        target_jump = 1.0 + min(0.3, mag * 0.005)
+                    else:
+                        target_angle = -3.0 * 3.14159 / 4.0
+                        target_jump = 1.0
+                        
+                    # Smooth angle interpolation with wrap around
+                    diff = (target_angle - self._current_angle + 3.14159) % (2 * 3.14159) - 3.14159
+                    self._current_angle += diff * 0.08
+                    
+                    # Smooth jump interpolation
+                    self._jump_scale += (target_jump - self._jump_scale) * 0.25
         # An override-redirect window is never restacked by the window manager,
         # so anything mapped after it (a new terminal, a focused app) would
         # otherwise bury it. Keep it pinned to the very top of the stack.
@@ -323,7 +353,7 @@ class Buddy(Gtk.Window):
 
         ctx.save()
         ctx.translate(x, y)
-        ctx.scale(scale * breathe, scale * breathe)
+        ctx.scale(scale * breathe * getattr(self, '_jump_scale', 1.0), scale * breathe * getattr(self, '_jump_scale', 1.0))
 
 
         # Glowing vibrant cursor
@@ -337,7 +367,7 @@ class Buddy(Gtk.Window):
 
         
         # Red equilateral triangle cursor pointing top-left
-        ctx.rotate(math.radians(-45 + self._bank))
+        ctx.rotate(-3.0 * 3.14159 / 4.0 + 3.14159 / 2.0 + self._bank)
         
         def path_triangle(scale_factor=1.0):
             ctx.new_path()
@@ -348,13 +378,21 @@ class Buddy(Gtk.Window):
             
 
 
-        # Triangle body
-        path_triangle(1.0)
-        ctx.set_source_rgba(red, green, blue, 0.95)
-        ctx.fill_preserve()
-        
+        # Soft blurred glow behind the cursor -- cairo has no blur filter, so
+        # a radial gradient fading to transparent stands in for one.
+        glow = cairo.RadialGradient(0, 7, 0, 0, 7, 15)
+        glow.add_color_stop_rgba(0.0, red, green, blue, 0.4)
+        glow.add_color_stop_rgba(1.0, red, green, blue, 0.0)
+        ctx.set_source(glow)
+        ctx.new_path()
+        ctx.arc(0, 7, 15, 0, 2 * 3.14159)
+        ctx.fill()
 
-        
+        # Triangle body, slightly translucent rather than fully opaque.
+        path_triangle(1.0)
+        ctx.set_source_rgba(red, green, blue, 0.85)
+        ctx.fill_preserve()
+
         ctx.restore()
         
         # Dialog Bubble if there's speech text
@@ -425,34 +463,29 @@ class Buddy(Gtk.Window):
             by += self._bubble_drag_offset[1]
             
             self._bubble_rect = (bx, by, bubble_w, bubble_h)
-            
-            # Draw tail
-            ctx.set_source_rgba(red, green, blue, 1.0)
-            ctx.set_line_width(2.0)
-            ctx.move_to(x, y)
-            
-            # Curve from cursor to center of bubble
-            ctrl1_x = x
-            ctrl1_y = by + bubble_h/2
-            ctrl2_x = bx + bubble_w/2
-            ctrl2_y = y
-            ctx.curve_to(ctrl1_x, ctrl1_y, ctrl2_x, ctrl2_y, bx + bubble_w/2, by + bubble_h/2)
-            ctx.stroke()
 
-            # Draw blue/red bubble background
-            ctx.set_source_rgba(red, green, blue, 1.0)
-
-            
-            # Rounded rectangle
             radius = 12.0
-            ctx.new_path()
-            ctx.arc(bx + radius, by + radius, radius, math.pi, 1.5 * math.pi)
-            ctx.arc(bx + w + pad_x*2 - radius, by + radius, radius, 1.5 * math.pi, 0)
-            ctx.arc(bx + w + pad_x*2 - radius, by + h + pad_y*2 - radius, radius, 0, 0.5 * math.pi)
-            ctx.arc(bx + radius, by + h + pad_y*2 - radius, radius, 0.5 * math.pi, math.pi)
-            ctx.close_path()
+
+            def _bubble_path(gx, gy, gw, gh, gr) -> None:
+                ctx.new_path()
+                ctx.arc(gx + gr, gy + gr, gr, 3.14159, 1.5 * 3.14159)
+                ctx.arc(gx + gw - gr, gy + gr, gr, 1.5 * 3.14159, 0)
+                ctx.arc(gx + gw - gr, gy + gh - gr, gr, 0, 0.5 * 3.14159)
+                ctx.arc(gx + gr, gy + gh - gr, gr, 0.5 * 3.14159, 3.14159)
+                ctx.close_path()
+
+            # Soft blurred glow behind the bubble, standing in for a blur.
+            for extra, layer_alpha in ((10.0, 0.05), (5.0, 0.10)):
+                _bubble_path(bx - extra, by - extra, bubble_w + extra * 2, bubble_h + extra * 2, radius + extra)
+                ctx.set_source_rgba(red, green, blue, layer_alpha)
+                ctx.fill()
+
+            # Draw blue/red bubble background, translucent rather than solid.
+            _bubble_path(bx, by, bubble_w, bubble_h, radius)
+            ctx.set_source_rgba(red, green, blue, 0.82)
             ctx.fill()
-            
+
+            # Draw white text
             # Draw white text
             ctx.set_source_rgba(1, 1, 1, 1)
             ctx.move_to(bx + pad_x, by + pad_y)

@@ -73,6 +73,10 @@ class Overlay(Gtk.Window):
         self._tick_id: int | None = None
         self._started = 0.0
         self._ttl = 12.0
+        # Returns the buddy's current speech-bubble rect (or None while it
+        # has none) so a label about to land under it can nudge sideways
+        # instead of overlapping it.
+        self._speech_rect_source = None
 
         self.set_app_paintable(True)
         self.set_decorated(False)
@@ -229,14 +233,28 @@ class Overlay(Gtk.Window):
     def showing(self) -> bool:
         return bool(self._items)
 
+    def set_speech_rect_source(self, fn) -> None:
+        """fn() should return the buddy's current speech-bubble rect
+        (x, y, w, h) in absolute screen pixels, or None while it has no
+        bubble up -- so a label about to land under it can nudge sideways
+        instead of being hidden."""
+        self._speech_rect_source = fn
+
     def label_rects(self) -> list[tuple[float, float, float, float]]:
-        """Rough (x, y, w, h) bounding boxes, in absolute screen pixels, of
-        every label currently drawn -- so other widgets (the buddy's own
-        speech bubble) can steer clear of them instead of overlapping."""
+        """(x, y, w, h) bounding boxes, in absolute screen pixels, of every
+        label currently drawn -- so other widgets (the buddy's own speech
+        bubble) can steer clear of them instead of overlapping. Prefers the
+        real box computed the last time each label was actually drawn
+        (`label_rect`, which also reflects a user drag); falls back to a
+        rough estimate of where it will land for one still flying in."""
         rects = []
         for item in self._items:
             label = item.get("label") or ""
             if not label:
+                continue
+            rect = item.get("label_rect")
+            if rect:
+                rects.append(rect)
                 continue
             kind = item.get("kind", "point")
             w, h = 11 * len(label) + 24, 34
@@ -246,7 +264,11 @@ class Overlay(Gtk.Window):
                 x2, y2 = item.get("x2", item["x"]), item.get("y2", item["y"])
                 x, y = (item["x"] + x2) / 2, (item["y"] + y2) / 2
             elif kind == "circle":
-                x, y = item["x"], item["y"] - item.get("w", 0) - 22
+                x, y = item["x"], item["y"] - item.get("width", item.get("w", 0)) - 22
+            elif kind == "poly":
+                points = item.get("points") or [(item["x"], item["y"])]
+                x = sum(p[0] for p in points) / len(points)
+                y = sum(p[1] for p in points) / len(points) - 30
             else:  # point, text
                 x, y = item["x"], item["y"]
             rects.append((x - 8, y - h / 2, w, h))
@@ -353,6 +375,32 @@ class Overlay(Gtk.Window):
         lpx = max(10.0, lpx)
         return lpx, lpy
 
+
+    def _draw_overlay_cursor(self, ctx, x, y, r, g, b, alpha=1.0, scale=1.0, angle=-3.0 * 3.14159 / 4.0):
+        ctx.save()
+        # Soft blurred glow behind the travelling ghost cursor.
+        glow = cairo.RadialGradient(x, y, 0, x, y, 16.0 * scale)
+        glow.add_color_stop_rgba(0.0, r, g, b, alpha * 0.35)
+        glow.add_color_stop_rgba(1.0, r, g, b, 0.0)
+        ctx.set_source(glow)
+        ctx.arc(x, y, 16.0 * scale, 0, 2 * 3.14159)
+        ctx.fill()
+
+        ctx.translate(x, y)
+        ctx.scale(scale, scale)
+        ctx.rotate(angle + 3.14159 / 2.0)
+        ctx.new_path()
+        ctx.move_to(0, 0)
+        ctx.line_to(-6, 10.39)
+        ctx.line_to(6, 10.39)
+        ctx.close_path()
+        ctx.set_source_rgba(r, g, b, alpha * 0.9)
+        ctx.fill_preserve()
+        ctx.set_source_rgba(1, 1, 1, alpha * 0.5)
+        ctx.set_line_width(1.5)
+        ctx.stroke()
+        ctx.restore()
+
     def _on_draw(self, _widget, ctx: cairo.Context) -> bool:
         ctx.set_operator(cairo.OPERATOR_SOURCE)
         ctx.set_source_rgba(0, 0, 0, 0)
@@ -363,67 +411,126 @@ class Overlay(Gtk.Window):
 
         elapsed = time.monotonic() - self._started
 
+        # Precompute state for all items
+        item_states = []
         for index, item in enumerate(self._items):
             age = elapsed - item["born"]
             if age < 0:
                 continue
 
-            # No ttl-based fade-out: a drawing stays fully visible until the
-            # user clears it themselves, not on a timer.
             alpha = 1.0
-
-
+                
             kind = item.get("kind", "point")
-            
-            # Setup Timeline
-            t1, t2, t3 = 0.4, 0.9, 1.3
-            
             sx, sy = item.get("start_x", item.get("x", 0.0)), item.get("start_y", item.get("y", 0.0))
             
             if kind == "box":
                 dsx, dsy = item["x"], item["y"]
                 dex, dey = item["x"] + item.get("width", 50), item["y"] + item.get("height", 50)
-                lpx, lpy = item["x"] + item.get("width", 50)/2, item["y"] - 30
+                lpx, lpy = item["x"] + item.get("width", 50)/2.0, item["y"] - 30
             elif kind == "line":
                 dsx, dsy = item["x"], item["y"]
                 dex, dey = item.get("x2", item["x"]), item.get("y2", item["y"])
-                lpx, lpy = (dsx+dex)/2, (dsy+dey)/2 - 30
+                lpx, lpy = (dsx + dex)/2.0, (dsy + dey)/2.0 - 30
             elif kind == "circle":
                 r = item.get("width", 20)
                 dsx, dsy = item["x"], item["y"] - r
                 dex, dey = item["x"], item["y"] + r
                 lpx, lpy = item["x"], item["y"] - r - 22
+            elif kind == "poly":
+                dsx, dsy = item["x"], item["y"]
+                dex, dey = dsx, dsy
+                lpx, lpy = dsx, dsy - 30
             else:
                 dsx, dsy = item["x"], item["y"]
                 dex, dey = dsx, dsy
-                lpx, lpy = self._point_label_pos(item)
-
+                lpx, lpy = dsx, dsy - 30
+                
             cursor_x, cursor_y = sx, sy
             draw_progress = 0.0
             label_progress = 0.0
-            pulse = (0.5 + 0.5 * math.sin(age * 5.0))
+            pulse = (0.5 + 0.5 * __import__("math").sin(age * 5.0))
             
-            if age < t1:
-                p = ease_out(age / t1)
+            angle_fly = __import__("math").atan2(dsy - sy, dsx - sx)
+            angle_drag = __import__("math").atan2(dey - dsy, dex - dsx)
+            angle_repo = __import__("math").atan2(lpy - dey, lpx - dex)
+            angle_default = -3.0 * 3.14159 / 4.0
+            
+            if dsx == sx and dsy == sy: angle_fly = angle_default
+            if dex == dsx and dey == dsy: angle_drag = angle_default
+            if lpx == dex and lpy == dey: angle_repo = angle_default
+            
+            t_angle = angle_default
+            c_jump = 1.0
+
+            # 1. 0.0 - 0.2: Pause and turn to dsx, dsy
+            if age < 0.2:
+                t_angle = angle_fly
+                cursor_x, cursor_y = sx, sy
+                draw_progress = 0.0
+            # 2. 0.2 - 0.6: Fly to dsx, dsy
+            elif age < 0.6:
+                p = ease_out((age - 0.2) / 0.4)
+                t_angle = angle_fly
                 cursor_x = sx + (dsx - sx) * p
                 cursor_y = sy + (dsy - sy) * p
                 draw_progress = 0.0
-            elif age < t2:
-                p = ease_out((age - t1) / (t2 - t1))
+                c_jump = 1.0 + 0.3 * __import__("math").sin(p * 3.14159)
+            # 3. 0.6 - 0.8: Pause and turn to dex, dey
+            elif age < 0.8:
+                t_angle = angle_drag
+                cursor_x, cursor_y = dsx, dsy
+                draw_progress = 0.0
+            # 4. 0.8 - 1.2: Drag to dex, dey
+            elif age < 1.2:
+                p = ease_out((age - 0.8) / 0.4)
+                t_angle = angle_drag
                 cursor_x = dsx + (dex - dsx) * p
                 cursor_y = dsy + (dey - dsy) * p
                 draw_progress = p
-            elif age < t3:
-                p = ease_out((age - t2) / (t3 - t2))
+                c_jump = 1.0 + 0.3 * __import__("math").sin(p * 3.14159)
+            # 5. 1.2 - 1.4: Pause and turn to lpx, lpy
+            elif age < 1.4:
+                t_angle = angle_repo
+                cursor_x, cursor_y = dex, dey
+                draw_progress = 1.0
+            # 6. 1.4 - 1.8: Fly to lpx, lpy
+            elif age < 1.8:
+                p = ease_out((age - 1.4) / 0.4)
+                t_angle = angle_repo
                 cursor_x = dex + (lpx - dex) * p
                 cursor_y = dey + (lpy - dey) * p
                 draw_progress = 1.0
-            else:
+                c_jump = 1.0 + 0.3 * __import__("math").sin(p * 3.14159)
+            # 7. 1.8 - 2.0: Pause and turn to default
+            elif age < 2.0:
+                t_angle = angle_default
                 cursor_x, cursor_y = lpx, lpy
                 draw_progress = 1.0
-                label_progress = min(1.0, (age - t3) / 0.3)
+            # 8. 2.0+: Fade out cursor, pop label
+            else:
+                t_angle = angle_default
+                cursor_x, cursor_y = lpx, lpy
+                draw_progress = 1.0
+                label_progress = min(1.0, (age - 2.0) / 0.3)
                 
-            # Draw the item based on draw_progress!
+            cursor_alpha = alpha
+            if age > 2.0:
+                cursor_alpha = alpha * max(0.0, 1.0 - (age - 2.0) / 0.5)
+
+            item_states.append({
+                "item": item, "index": index, "age": age, "alpha": alpha, "pulse": pulse,
+                "kind": kind, "dsx": dsx, "dsy": dsy, "dex": dex, "dey": dey, "lpx": lpx, "lpy": lpy,
+                "cursor_x": cursor_x, "cursor_y": cursor_y, "draw_progress": draw_progress,
+                "label_progress": label_progress, "cursor_alpha": cursor_alpha,
+                "t_angle": t_angle, "c_jump": c_jump
+            })
+
+        # PASS 1: Shapes
+        for st in item_states:
+            item, alpha, pulse, draw_progress, kind, dsx, dsy, cursor_x, cursor_y = (
+                st["item"], st["alpha"], st["pulse"], st["draw_progress"], st["kind"], 
+                st["dsx"], st["dsy"], st["cursor_x"], st["cursor_y"]
+            )
             if kind == "box":
                 self._draw_box(ctx, item["x"], item["y"], item.get("width", 50) * max(0.01, draw_progress), item.get("height", 50) * max(0.01, draw_progress), item, alpha, pulse, draw_progress)
             elif kind == "line":
@@ -432,23 +539,33 @@ class Overlay(Gtk.Window):
                 self._draw_arc(ctx, dsx, dsy, cursor_x, cursor_y, item.get("width", 0.2), item, alpha, draw_progress)
             elif kind == "circle":
                 self._draw_circle(ctx, item["x"], item["y"], item.get("width", 20) * draw_progress, item, alpha, pulse, draw_progress)
+            elif kind == "poly":
+                self._draw_poly(ctx, item.get("points") or [], item, alpha, draw_progress)
             elif kind == "point":
                 self._draw_point(ctx, dsx, dsy, item, alpha, pulse, draw_progress)
-            elif kind == "text":
-                self._draw_text(ctx, dsx, dsy, item, alpha, draw_progress)
 
-            # Draw the ghost sub-cursor!
-            red, green, blue = item["colour"]
-            
-            cursor_alpha = alpha
-            if age > t3:
-                cursor_alpha = alpha * max(0.0, 1.0 - (age - t3) / 0.5)
-                
+        # PASS 2: Cursors (always on top of shapes)
+        for st in item_states:
+            item, index, cursor_alpha, cursor_x, cursor_y, t_angle, c_jump = st["item"], st["index"], st["cursor_alpha"], st["cursor_x"], st["cursor_y"], st["t_angle"], st["c_jump"]
             if cursor_alpha > 0.01:
-                self._draw_overlay_cursor(ctx, cursor_x, cursor_y, red, green, blue, alpha=cursor_alpha)
-            
-            # Draw label if it's time
-            if age >= t2 and item.get("label"):
+                red, green, blue = item["colour"]
+                
+                c_angle = item.get("c_angle", -3.0 * 3.14159 / 4.0)
+                diff = (t_angle - c_angle + 3.14159) % (2 * 3.14159) - 3.14159
+                
+                # Smooth rotation without jitter
+                item["c_angle"] = c_angle + diff * 0.15
+                
+                self._draw_overlay_cursor(ctx, cursor_x, cursor_y, red, green, blue, alpha=cursor_alpha, scale=c_jump, angle=item["c_angle"])
+
+        # PASS 3: Labels (always on top of everything)
+        for st in item_states:
+            item, age, alpha, label_progress, lpx, lpy, kind, dsx, dsy, dex, dey = (
+                st["item"], st["age"], st["alpha"], st["label_progress"], 
+                st["lpx"], st["lpy"], st["kind"], st["dsx"], st["dsy"], st["dex"], st["dey"]
+            )
+            red, green, blue = item["colour"]
+            if age >= 1.8 and item.get("label"):
                 tx, ty = dsx, dsy
                 if kind == "box":
                     tx, ty = dsx + (dex - dsx)/2.0, dsy + (dey - dsy)/2.0
@@ -458,74 +575,79 @@ class Overlay(Gtk.Window):
                     tx, ty = dsx, dsy + item.get("width", 20)
                 elif kind == "arc":
                     tx, ty = dsx + (dex - dsx)/2.0, dsy + (dey - dsy)/2.0
-                    
-                self._draw_label(ctx, lpx, lpy, item["label"], alpha * label_progress, (red, green, blue), item=item, align_center_y=True, target_pos=(tx, ty))
+
+                # The label shows the moment it's due, whether or not the
+                # buddy is talking elsewhere on screen. Only if the buddy's
+                # own speech bubble actually overlaps it does it nudge
+                # sideways, clear of the bubble, rather than waiting.
+                label_x = lpx
+                bubble = self._speech_rect_source() if self._speech_rect_source else None
+                if bubble:
+                    bbx, bby, bbw, bbh = bubble
+                    est_w = 11 * len(item["label"]) + 24
+                    est_h = 34
+                    if (label_x - est_w / 2.0 < bbx + bbw and label_x + est_w / 2.0 > bbx and
+                            lpy - est_h / 2.0 < bby + bbh and lpy + est_h / 2.0 > bby):
+                        bubble_cx = bbx + bbw / 2.0
+                        direction = 1.0 if label_x >= bubble_cx else -1.0
+                        label_x += direction * (bbw / 2.0 + est_w / 2.0 + 24.0)
+
+                self._draw_label(ctx, label_x, lpy, item["label"], alpha * label_progress, (red, green, blue), item=item, align_center_y=True, target_pos=(tx, ty))
 
         try:
-            region = cairo.Region()
+            region = __import__("cairo").Region()
             for item in self._items:
                 rect = item.get("label_rect")
                 if rect:
                     bx, by, bw, bh = rect
-                    region.union(cairo.Region(cairo.RectangleInt(int(bx), int(by), int(bw), int(bh))))
+                    region.union(__import__("cairo").Region(__import__("cairo").RectangleInt(int(bx), int(by), int(bw), int(bh))))
             self.input_shape_combine_region(region)
         except Exception:
             pass
 
         return False
 
-        elapsed = time.monotonic() - self._started
-        fade = self._fade(elapsed)
-        ox, oy = self._origin
-
-        for item in self._items:
-            age = elapsed - item.get("born", 0.0)
-            if age < 0:
-                continue
-            entry = ease_out(age / FLY_SECONDS)
-            pulse = 0.5 + 0.5 * math.sin(age * 4.0)
-            alpha = fade * min(1.0, age / 0.12)
-            kind = item.get("kind", "point")
-            if kind == "point":
-                self._draw_pointer(ctx, item["x"] - ox, item["y"] - oy, item, alpha, pulse, entry)
-            elif kind == "click":
-                self._draw_click(ctx, item["x"] - ox, item["y"] - oy, age)
-            elif kind == "drag":
-                self._draw_drag(ctx, item["x"] - ox, item["y"] - oy, item.get("dx", 0) - ox, item.get("dy", 0) - oy, age)
-            elif kind == "line":
-                self._draw_line(ctx, item["x"] - ox, item["y"] - oy,
-                                item.get("x2", item["x"]) - ox, item.get("y2", item["y"]) - oy,
-                                item, alpha, entry)
-            elif kind == "arc":
-                self._draw_arc(ctx, item["x"] - ox, item["y"] - oy,
-                               item.get("x2", item["x"]) - ox, item.get("y2", item["y"]) - oy,
-                               item.get("bulge", 0.0), item, alpha, entry)
-            elif kind == "circle":
-                self._draw_circle(ctx, item["x"] - ox, item["y"] - oy, item.get("w", 0),
-                                  item, alpha, pulse, entry)
-            elif kind == "text":
-                if item.get("label"):
-                    self._draw_label(ctx, item["x"] - ox, item["y"] - oy, item["label"], alpha,
-                                     item["colour"], align_center_y=True)
-            else:
-                self._draw_box(ctx, item["x"] - ox, item["y"] - oy, item.get("w", 0), item.get("h", 0), item, alpha, pulse, entry)
-        return False
 
     def _fade(self, elapsed: float) -> float:
         remaining = self._ttl - elapsed
         return max(0.0, min(1.0, remaining / 0.8))
 
+    def _stroke_with_glow(self, ctx, red, green, blue, alpha, base_width=3.0) -> None:
+        """A soft blurred halo under a crisp stroke. Cairo has no blur
+        filter, so a few progressively wider, fainter passes underneath
+        fake one -- reused by every line-based marker (line/arc/poly)."""
+        for extra, layer_alpha in ((14.0, 0.05), (7.0, 0.10)):
+            ctx.set_line_width(base_width + extra)
+            ctx.set_source_rgba(red, green, blue, alpha * layer_alpha)
+            ctx.stroke_preserve()
+        ctx.set_line_width(base_width)
+        ctx.set_source_rgba(red, green, blue, alpha * 0.8)
+        ctx.stroke()
+
     def _draw_point(self, ctx, x, y, item, alpha, pulse, entry) -> None:
         red, green, blue = item.get("colour") or self.accent
-        # Just a glowing spot
-        radius = 15.0 * entry
+        radius = 10.0 * entry
+
         ctx.save()
-        ctx.set_source_rgba(red, green, blue, alpha * 0.1 * pulse)
-        ctx.arc(x, y, radius + 10, 0, 2 * 3.14159)
+        # Soft outer glow: a radial gradient fading to fully transparent,
+        # instead of a flat translucent disc, so it actually reads as a glow.
+        glow_r = max(1.0, radius + 14.0)
+        glow = cairo.RadialGradient(x, y, 0, x, y, glow_r)
+        glow.add_color_stop_rgba(0.0, red, green, blue, alpha * 0.35 * pulse)
+        glow.add_color_stop_rgba(1.0, red, green, blue, 0.0)
+        ctx.set_source(glow)
+        ctx.arc(x, y, glow_r, 0, 2 * 3.14159)
         ctx.fill()
-        
-        ctx.set_source_rgba(red, green, blue, alpha * entry)
-        ctx.arc(x, y, radius, 0, 2 * 3.14159)
+
+        # The dot itself: a bright core fading to the accent colour at the
+        # rim, for a glowing-orb look rather than a flat disc, and slightly
+        # translucent rather than fully opaque.
+        core_r = max(1.0, radius)
+        core = cairo.RadialGradient(x - core_r * 0.3, y - core_r * 0.3, 0, x, y, core_r)
+        core.add_color_stop_rgba(0.0, min(1.0, red + 0.5), min(1.0, green + 0.5), min(1.0, blue + 0.5), alpha * entry * 0.9)
+        core.add_color_stop_rgba(1.0, red, green, blue, alpha * entry * 0.85)
+        ctx.set_source(core)
+        ctx.arc(x, y, core_r, 0, 2 * 3.14159)
         ctx.fill()
         ctx.restore()
 
@@ -538,21 +660,25 @@ class Overlay(Gtk.Window):
         x, y = cx - width / 2.0, cy - height / 2.0
 
         radius = 20.0
-        
-        # Outer soft glow
-        ctx.set_source_rgba(red, green, blue, alpha * 0.1 * pulse)
-        self._rounded_rect(ctx, x - 4, y - 4, width + 8, height + 8, radius + 4)
-        ctx.fill()
-        
+
+        # Outer soft blurred glow: a couple of progressively wider, fainter
+        # passes standing in for a real blur, which cairo has no filter for.
+        for extra, layer_alpha in ((14.0, 0.04 * pulse), (6.0, 0.08 * pulse)):
+            self._rounded_rect(ctx, x - extra, y - extra, width + extra * 2, height + extra * 2, radius + extra)
+            ctx.set_source_rgba(red, green, blue, alpha * layer_alpha)
+            ctx.fill()
+
         self._rounded_rect(ctx, x, y, width, height, radius)
-        ctx.set_source_rgba(red, green, blue, alpha * 0.08 * entry)
+        ctx.set_source_rgba(red, green, blue, alpha * 0.07 * entry)
         ctx.fill()
-        
+
+        ctx.set_dash([8.0, 6.0])
         self._rounded_rect(ctx, x, y, width, height, radius)
-        ctx.set_source_rgba(red, green, blue, alpha * (0.8 + 0.2 * pulse))
+        ctx.set_source_rgba(red, green, blue, alpha * (0.7 + 0.15 * pulse))
         ctx.set_line_width(3.5)
         ctx.stroke()
-        
+        ctx.set_dash([])
+
         self._rounded_rect(ctx, x, y, width, height, radius)
         ctx.set_source_rgba(1, 1, 1, alpha * 0.3)
         ctx.set_line_width(1.0)
@@ -567,12 +693,10 @@ class Overlay(Gtk.Window):
         cur_y = y1 + (y2 - y1) * entry
 
         ctx.save()
-        ctx.set_source_rgba(red, green, blue, alpha * 0.9)
-        ctx.set_line_width(3.0)
         ctx.set_line_cap(cairo.LINE_CAP_ROUND)
         ctx.move_to(x1, y1)
         ctx.line_to(cur_x, cur_y)
-        ctx.stroke()
+        self._stroke_with_glow(ctx, red, green, blue, alpha, base_width=3.0)
         ctx.restore()
 
 
@@ -590,35 +714,62 @@ class Overlay(Gtk.Window):
         reveal = min(1.0, entry * 1.4)
 
         ctx.save()
-        ctx.set_source_rgba(red, green, blue, alpha * 0.9 * reveal)
-        ctx.set_line_width(3.0)
         ctx.set_line_cap(cairo.LINE_CAP_ROUND)
         ctx.move_to(x1, y1)
         ctx.curve_to(mid_x, mid_y, mid_x, mid_y, x2, y2)
-        ctx.stroke()
+        self._stroke_with_glow(ctx, red, green, blue, alpha * reveal, base_width=3.0)
         ctx.restore()
-
-        label = item.get("label") or ""
-        if label and entry > 0.6:
-            self._draw_label(ctx, mid_x, mid_y, label, alpha, (red, green, blue),
-                             align_center_y=True)
 
     def _draw_circle(self, ctx, x, y, radius, item, alpha, pulse, entry) -> None:
         red, green, blue = item["colour"]
         radius = max(1.0, radius) * (0.85 + 0.15 * entry)
 
         ctx.save()
-        ctx.set_source_rgba(red, green, blue, alpha * 0.12 * entry)
+        # Outer blurred glow, bleeding past the ring itself.
+        glow = cairo.RadialGradient(x, y, max(1.0, radius - 8.0), x, y, radius + 14.0)
+        glow.add_color_stop_rgba(0.0, red, green, blue, alpha * 0.25 * pulse)
+        glow.add_color_stop_rgba(1.0, red, green, blue, 0.0)
+        ctx.set_source(glow)
+        ctx.arc(x, y, radius + 14.0, 0, math.tau)
+        ctx.fill()
+
+        ctx.set_source_rgba(red, green, blue, alpha * 0.10 * entry)
         ctx.arc(x, y, radius, 0, math.tau)
         ctx.fill()
 
-        ctx.set_source_rgba(red, green, blue, alpha * (0.85 + 0.15 * pulse))
+        ctx.set_dash([8.0, 6.0])
+        ctx.set_source_rgba(red, green, blue, alpha * (0.75 + 0.15 * pulse))
         ctx.set_line_width(3.0)
-        ctx.arc(x, y, radius, 0, math.tau)
+        ctx.arc(x, y, radius, 0, 2 * 3.14159)
         ctx.stroke()
+        ctx.set_dash([])
         ctx.restore()
 
+    def _draw_poly(self, ctx, points, item, alpha, progress) -> None:
+        """A closed shape through 3+ points, revealed edge by edge so it
+        still reads as being sketched rather than popping in at once."""
+        if len(points) < 3:
+            return
+        red, green, blue = item["colour"]
+        loop = list(points) + [points[0]]
+        edge_count = len(loop) - 1
+        edges_done = progress * edge_count
 
+        ctx.save()
+        ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+        ctx.set_line_join(cairo.LINE_JOIN_ROUND)
+        ctx.move_to(*loop[0])
+        for i in range(edge_count):
+            edge_progress = max(0.0, min(1.0, edges_done - i))
+            if edge_progress <= 0.0:
+                break
+            x1, y1 = loop[i]
+            x2, y2 = loop[i + 1]
+            ctx.line_to(x1 + (x2 - x1) * edge_progress, y1 + (y2 - y1) * edge_progress)
+            if edge_progress < 1.0:
+                break
+        self._stroke_with_glow(ctx, red, green, blue, alpha, base_width=3.0)
+        ctx.restore()
 
     def _draw_label(self, ctx, x, y, text, alpha, colour, item=None, align_center_y=False, target_pos=None) -> None:
         red, green, blue = colour
@@ -668,12 +819,24 @@ class Overlay(Gtk.Window):
             ctx.curve_to(ctrl1_x, ctrl1_y, ctrl2_x, ctrl2_y, x + box_w/2.0, y + box_h/2.0)
             ctx.stroke()
 
-        # Draw blue bubble background
-
-        ctx.set_source_rgba(red, green, blue, alpha)
-        
-        # Rounded rectangle
+        # Soft blurred glow behind the bubble, standing in for a real blur.
         radius = 8.0
+        for extra, layer_alpha in ((10.0, 0.05), (5.0, 0.10)):
+            ctx.new_path()
+            gx, gy, gw, gh = x - extra, y - extra, box_w + extra * 2, box_h + extra * 2
+            gr = radius + extra
+            ctx.arc(gx + gr, gy + gr, gr, math.pi, 1.5 * math.pi)
+            ctx.arc(gx + gw - gr, gy + gr, gr, 1.5 * math.pi, 0)
+            ctx.arc(gx + gw - gr, gy + gh - gr, gr, 0, 0.5 * math.pi)
+            ctx.arc(gx + gr, gy + gh - gr, gr, 0.5 * math.pi, math.pi)
+            ctx.close_path()
+            ctx.set_source_rgba(red, green, blue, alpha * layer_alpha)
+            ctx.fill()
+
+        # Draw the bubble background, translucent rather than solid.
+        ctx.set_source_rgba(red, green, blue, alpha * 0.82)
+
+        # Rounded rectangle
         ctx.new_path()
         ctx.arc(x + radius, y + radius, radius, math.pi, 1.5 * math.pi)
         ctx.arc(x + box_w - radius, y + radius, radius, 1.5 * math.pi, 0)
@@ -681,7 +844,7 @@ class Overlay(Gtk.Window):
         ctx.arc(x + radius, y + box_h - radius, radius, 0.5 * math.pi, math.pi)
         ctx.close_path()
         ctx.fill()
-        
+
         # Draw white text
         ctx.set_source_rgba(1, 1, 1, alpha)
         ctx.move_to(x + pad_x, y + pad_y)

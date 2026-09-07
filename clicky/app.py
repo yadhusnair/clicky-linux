@@ -55,7 +55,12 @@ class ClickyApp:
                                      self._system_prompt("agent"))
         self.recorder = Recorder(cfg)
         self.stt = SpeechToText(cfg)
-        self.tts = TextToSpeech(cfg, lambda text: GLib.idle_add(self.buddy.set_speech, text))
+        # Marker positions queued up while streaming, applied one at a time as
+        # each sentence actually starts being spoken -- so the buddy visits a
+        # second location only once it is done talking about the first one,
+        # instead of racing ahead of its own speech.
+        self._pending_moves: list[tuple[float, float]] = []
+        self.tts = TextToSpeech(cfg, lambda text: GLib.idle_add(self._on_speak_start, text))
 
         self.overlay = Overlay(cfg.get("ui.accent", "#3ba7ff"))
         self.gallery = Gallery(cfg)
@@ -63,6 +68,7 @@ class ClickyApp:
         self.ask_dialog = build_ask_dialog(self._submit_typed)
         self.buddy = Buddy(cfg)
         self.buddy.set_obstacle_source(self.overlay.label_rects)
+        self.overlay.set_speech_rect_source(self.buddy.bubble_rect)
         self.agents = AgentManager(self)
         self.agent_tray = AgentTray(self.agents)
 
@@ -249,10 +255,27 @@ class ClickyApp:
         self.backend.interrupt()
         self.overlay.clear()
         self.buddy.resume_following()
+        self._pending_moves.clear()
         self._busy = False
         self.set_state("idle")
         self.chat.set_status("stopped")
         self.bridge.publish("stopped")
+
+    def _on_speak_start(self, text: str) -> None:
+        """Fires right as a queued line of speech starts playing -- the cue
+        to advance to wherever the buddy was told to point at next, so a
+        move and the sentence about it land together."""
+        if self._pending_moves:
+            x, y = self._pending_moves.pop(0)
+            self.buddy.move_to(x, y)
+        self.buddy.set_speech(text)
+
+    def _queue_move(self, x: float, y: float) -> None:
+        def _append() -> None:
+            if self._pending_moves and self._pending_moves[-1] == (x, y):
+                return
+            self._pending_moves.append((x, y))
+        GLib.idle_add(_append)
 
 
     def cycle_engine(self) -> None:
@@ -278,6 +301,53 @@ class ClickyApp:
         
         # Notify the user
         self._note(f"Switched engine to {next_engine}")
+
+    def _current_model_name(self) -> str:
+        engine = self.backend.name.lower()
+        return self.cfg.get(f"backend.{engine}_model") or "default"
+
+    def open_model_picker(self, x: int, y: int) -> None:
+        from .backend.factory import available_models
+        engine = self.backend.name.lower()
+        self._note(f"loading {engine} models…")
+
+        def _fetch() -> None:
+            models = available_models(engine)
+            GLib.idle_add(self._show_model_picker, engine, models, x, y)
+
+        threading.Thread(target=_fetch, daemon=True).start()
+
+    def _show_model_picker(self, engine: str, models: list, x: int, y: int) -> bool:
+        if not models:
+            self._note(f"no model list available for {engine}")
+            return False
+
+        current = self.cfg.get(f"backend.{engine}_model") or ""
+        items = []
+        for model_id, name in models:
+            label = f"{name} (current)" if model_id == current else name
+            items.append((label, lambda m=model_id, n=name: self._switch_model(engine, m, n)))
+
+        if self._menu is not None:
+            try:
+                self._menu.destroy()
+            except Exception:
+                pass
+        self._menu = build_popup(items)
+        self._menu.move(x, y)
+        self._menu.show_all()
+        self._menu.present()
+        return False
+
+    def _switch_model(self, engine: str, model_id: str, name: str) -> None:
+        self.backend.stop()
+        self.cfg.set(f"backend.{engine}_model", model_id)
+        self.cfg.save()
+        self.backend = build_backend(self.cfg, self._system_prompt("talk"),
+                                     self._system_prompt("agent"))
+        self.backend.set_env(tools.agent_env(self.bridge.host, self.bridge.port, self.bridge.token) if self.bridge.server else {})
+        self.backend.start()
+        self._note(f"Switched model to {name}")
 
     def reset_conversation(self) -> None:
         self.stop_current()
@@ -414,7 +484,13 @@ class ClickyApp:
                               active_shot, chunk.ttl or 12.0, mode)
                 for marker in chunk.markers:
                     target = marker.to_screen(active_shot)
-                    GLib.idle_add(self.buddy.move_to, target["x"], target["y"])
+                    if speaker.enabled:
+                        # Held back until speech actually reaches this point,
+                        # so the buddy doesn't race ahead to the next spot
+                        # while still explaining the previous one.
+                        self._queue_move(target["x"], target["y"])
+                    else:
+                        GLib.idle_add(self.buddy.move_to, target["x"], target["y"])
                 if not self.buddy.state == "speaking":
                     self._apply_state(generation, "speaking")
             if chunk.images:
@@ -687,6 +763,8 @@ class ClickyApp:
             ("New conversation", self.reset_conversation),
             (None, None),
             (f"Engine: {self.backend.name}", self.cycle_engine),
+            (f"Model: {self._current_model_name()}",
+             lambda: GLib.idle_add(self.open_model_picker, x, y)),
             (f"Ears: {self.stt.describe()}", lambda: None),
             (f"Voice: {self.tts.describe()}", lambda: None),
             (f"Desktop control: {control_state}", lambda: None),
