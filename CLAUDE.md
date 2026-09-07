@@ -121,3 +121,13 @@ is done.
 - `MarkerStream` in `protocol.py` is deliberately conservative about holding back
   partial matches (`PARTIAL_RE`) so a marker split across two stream deltas is never
   spoken/drawn half-formed — be careful with regex changes there.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live as GitHub Issues in `yadhusnair/clicky-linux`, via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Domain docs
+
+Single-context: one `CONTEXT.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
