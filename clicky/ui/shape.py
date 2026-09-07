@@ -53,13 +53,25 @@ def items_region(items: list[dict], origin: tuple[int, int],
     for item in items:
         x = item["x"] - ox
         y = item["y"] - oy
-        if item["kind"] == "point":
+        kind = item["kind"]
+        if kind == "point":
             # The arrow flies in from the upper left, so the region is
             # deliberately lopsided rather than a square centred on the target.
             add(x - 270, y - 270, 340, 340)
             label = item.get("label") or ""
             if label:
                 add(x - 280, y - 290, 60 + 11 * len(label), 60)
+        elif kind == "line":
+            x2 = item.get("x2", item["x"]) - ox
+            y2 = item.get("y2", item["y"]) - oy
+            left, top = min(x, x2), min(y, y2)
+            add(left - 40, top - 40, abs(x2 - x) + 80, abs(y2 - y) + 80)
+            label = item.get("label") or ""
+            if label:
+                add((x + x2) / 2 - 20, (y + y2) / 2 - 40, 60 + 11 * len(label), 80)
+        elif kind == "text":
+            label = item.get("label") or ""
+            add(x - 20, y - 40, 60 + 11 * len(label), 80)
         else:
             add(x - 70, y - 90, item.get("w", 0) + 140, item.get("h", 0) + 180)
     return region

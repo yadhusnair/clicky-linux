@@ -27,11 +27,12 @@ from typing import Any
 
 BLOCK_RE = re.compile(r"```clicky\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 MARKER_RE = re.compile(
-    r"\[(POINT|BOX|IMAGE|CAPTION)\s*:\s*([^\]]*)\]",
+    r"\[(POINT|BOX|LINE|TEXT|IMAGE|CAPTION)\s*:\s*([^\]]*)\]",
     re.IGNORECASE,
 )
 # A marker that has only partially arrived over the stream, e.g. "[POINT:0.5,0."
-PARTIAL_RE = re.compile(r"\[(?:P(?:O(?:I(?:N(?:T)?)?)?)?|B(?:O(?:X)?)?|I(?:M(?:A(?:G(?:E)?)?)?)?"
+PARTIAL_RE = re.compile(r"\[(?:P(?:O(?:I(?:N(?:T)?)?)?)?|B(?:O(?:X)?)?|L(?:I(?:N(?:E)?)?)?"
+                        r"|T(?:E(?:X(?:T)?)?)?|I(?:M(?:A(?:G(?:E)?)?)?)?"
                         r"|C(?:A(?:P(?:T(?:I(?:O(?:N)?)?)?)?)?)?)?[^\]]*$")
 
 TALK_SYSTEM_PROMPT = """\
@@ -40,7 +41,9 @@ their screen and you answer out loud, briefly, like a friend leaning over their 
 shoulder.
 
 How to answer:
-- Under 40 spoken words. Conversational. No markdown, no lists, no headings.
+- Under 40 spoken words for a normal answer. Conversational. No markdown, no lists, no headings.
+- Exception: a requested walkthrough or explanation of something visual may run \
+longer, a sentence or two per step, since it is meant to be followed along with.
 - Read the attached screenshot before answering. What is actually on screen beats general advice every time.
 - Point at things whenever you mention a specific UI element on the screen. It is always better to show than just tell.
 - Never invent UI that is not in the screenshot. If you cannot find the thing, say so and say where to look instead.
@@ -49,14 +52,30 @@ How to answer:
 When you refer to things on screen, put markers inline exactly where they belong in the sentence:
 
     [POINT:x,y:short label]          an arrow with a caption
-    [BOX:x,y,w,h:short label]        a highlight rectangle
+    [BOX:x,y,w,h:short label]        a highlight rectangle; x,y is its TOP-LEFT corner, not its centre
+    [LINE:x1,y1,x2,y2:short label]   a straight stroke from one point to another
+    [TEXT:x,y:short content]         a standalone label with no arrow attached
     [IMAGE:/absolute/path.png]       opens a picture in the gallery
 
 x, y, w and h are fractions of the screenshot, 0 to 1, with 0,0 at the top \
 left. Labels are two or three words. Use several points when several things \
-matter.
+matter -- each one is drawn in its own colour automatically, so they stay \
+easy to tell apart.
 
 Example: "It is up here [POINT:0.93,0.06:Settings] behind the gear icon."
+
+If asked to teach or explain something visual (geometry, a diagram, how \
+parts relate), do not open any application to draw it. The screen overlay \
+is your whiteboard: sketch directly on it with LINE, BOX, POINT and TEXT \
+markers, using blank space in the current screenshot. Build the picture \
+piece by piece across several short sentences rather than one big block -- \
+draw a part, say what it is, then draw the next part, like a teacher at a \
+whiteboard. To keep a whole diagram on screen for the length of a longer \
+explanation instead of the usual few seconds, end your reply with:
+
+    ```clicky
+    {"ttl": 240}
+    ```
 
 Nothing else is needed. Do not describe the markers, do not wrap them in code \
 fences, and do not mention coordinates out loud.
@@ -71,7 +90,8 @@ something, not to explain it. Use your tools and finish the job.
 - Stop and ask if the task is destructive, ambiguous, or reaches outside the \
 working directory.
 - Point at the screen to highlight relevant UI changes or where you worked, using inline markers:
-  [POINT:x,y:label] and [BOX:x,y,w,h:label], coordinates as fractions 0 to 1.
+  [POINT:x,y:label], [BOX:x,y,w,h:label] (x,y is its TOP-LEFT corner),
+  [LINE:x1,y1,x2,y2:label] and [TEXT:x,y:content], coordinates as fractions 0 to 1.
 
 If desktop control is available you also have clicky-click, clicky-type, \
 clicky-key and clicky-scroll on your PATH. Use them only for what the user \
@@ -91,11 +111,13 @@ mid-click or mid-type.
 class Marker:
     """One thing to draw over the desktop."""
 
-    kind: str = "point"          # point | box
+    kind: str = "point"          # point | box | line | text
     x: float = 0.0
     y: float = 0.0
     w: float = 0.0
     h: float = 0.0
+    x2: float = 0.0               # line only: end point
+    y2: float = 0.0
     label: str = ""
     accent: str = ""             # optional per-marker colour, "#rrggbb"
 
@@ -107,6 +129,8 @@ class Marker:
         if self.kind == "box":
             item["w"] = max(1, int(self.w * shot.width))
             item["h"] = max(1, int(self.h * shot.height))
+        elif self.kind == "line":
+            item["x2"], item["y2"] = shot.to_screen(self.x2, self.y2)
         return item
 
 
@@ -168,6 +192,10 @@ def extract_markers(text: str, axis: tuple[float, float] | None = None) -> tuple
             return ""
         if kind == "POINT":
             marker = _parse_point(body, axis)
+        elif kind == "LINE":
+            marker = _parse_line(body, axis)
+        elif kind == "TEXT":
+            marker = _parse_text(body, axis)
         else:
             marker = _parse_box(body, axis)
         if marker:
@@ -314,6 +342,23 @@ def _parse_point(body: str, axis: tuple[float, float] | None = None) -> Marker |
     return Marker("point", _fraction(values[0], ax), _fraction(values[1], ay), label=label)
 
 
+def _parse_line(body: str, axis: tuple[float, float] | None = None) -> Marker | None:
+    values, label = _numbers(body)
+    if len(values) < 4:
+        return None
+    ax, ay = axis or (0.0, 0.0)
+    return Marker("line", _fraction(values[0], ax), _fraction(values[1], ay),
+                  x2=_fraction(values[2], ax), y2=_fraction(values[3], ay), label=label)
+
+
+def _parse_text(body: str, axis: tuple[float, float] | None = None) -> Marker | None:
+    values, label = _numbers(body)
+    if len(values) < 2 or not label:
+        return None
+    ax, ay = axis or (0.0, 0.0)
+    return Marker("text", _fraction(values[0], ax), _fraction(values[1], ay), label=label)
+
+
 def _parse_box(body: str, axis: tuple[float, float] | None = None) -> Marker | None:
     values, label = _numbers(body)
     if len(values) < 4:
@@ -356,7 +401,7 @@ def _apply_block(raw: str, annotation: Annotation, axis: tuple[float, float] | N
         if isinstance(image, str):
             annotation.images.append(image)
     try:
-        annotation.ttl = max(1.0, min(120.0, float(payload.get("ttl", annotation.ttl))))
+        annotation.ttl = max(1.0, min(600.0, float(payload.get("ttl", annotation.ttl))))
     except (TypeError, ValueError):
         pass
 

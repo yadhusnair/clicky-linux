@@ -164,21 +164,22 @@ class ClickyApp:
     # ------------------------------------------------------- push to talk flow
 
     def _talk_press(self) -> None:
-        self._begin_listening()
+        self._begin_listening("talk")
 
     def _talk_release(self) -> None:
         self._end_listening("talk")
 
     def _agent_press(self) -> None:
-        self._begin_listening()
+        self._begin_listening("agent")
 
     def _agent_release(self) -> None:
         self._end_listening("agent")
 
-    def _begin_listening(self) -> None:
+    def _begin_listening(self, mode: str) -> None:
         if self._busy:
-            self.chat.set_status("still working on the last one")
-            return
+            # Interrupt whatever is in flight and start fresh, rather than
+            # refusing -- the hotkey should always mean "listen now".
+            self.stop_current()
         if not self.cfg.get("voice.enabled", True) or not self.recorder.available():
             GLib.idle_add(self._open_chat)
             return
@@ -189,6 +190,9 @@ class ClickyApp:
         self.tts.stop()                     # barge-in: talking over Clicky stops it
         if self.recorder.start():
             self.set_state("listening")
+        if mode == "agent":
+            sound.play("launch", enabled=self.cfg.get("sounds.enabled", True))
+        else:
             sound.play("listening", enabled=self.cfg.get("sounds.enabled", True))
 
     def _end_listening(self, mode: str) -> None:

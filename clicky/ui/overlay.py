@@ -31,6 +31,11 @@ STAGGER_SECONDS = 0.16 # gap between consecutive markers landing
 
 DEFAULT_ACCENT = "#7c5cff"
 
+# Markers beyond the first in a batch rotate through these so that several
+# points/boxes/lines on screen at once stay easy to tell apart at a glance,
+# without the model having to think about colour at all.
+AUTO_PALETTE = ("#3ba7ff", "#2ecc71", "#f5a623", "#ff5c8a", "#22d3ee")
+
 
 def parse_rgb(hex_colour: str, fallback: tuple[float, float, float] = (0.49, 0.36, 1.0)):
     value = (hex_colour or "").lstrip("#")
@@ -176,7 +181,15 @@ class Overlay(Gtk.Window):
     def _prepare(self, item: dict, index: int) -> dict:
         prepared = dict(item)
         prepared.setdefault("kind", "point")
-        prepared["colour"] = parse_rgb(item.get("accent") or "", self.accent)
+        accent = item.get("accent") or ""
+        if accent:
+            prepared["colour"] = parse_rgb(accent, self.accent)
+        elif index == 0:
+            # The lone/first marker keeps the user's configured accent, so a
+            # single point-at-one-thing reply looks exactly as it always has.
+            prepared["colour"] = self.accent
+        else:
+            prepared["colour"] = parse_rgb(AUTO_PALETTE[(index - 1) % len(AUTO_PALETTE)])
         prepared["born"] = index * STAGGER_SECONDS
         return prepared
 
@@ -229,6 +242,14 @@ class Overlay(Gtk.Window):
                 self._draw_click(ctx, item["x"] - ox, item["y"] - oy, age)
             elif kind == "drag":
                 self._draw_drag(ctx, item["x"] - ox, item["y"] - oy, item.get("dx", 0) - ox, item.get("dy", 0) - oy, age)
+            elif kind == "line":
+                self._draw_line(ctx, item["x"] - ox, item["y"] - oy,
+                                item.get("x2", item["x"]) - ox, item.get("y2", item["y"]) - oy,
+                                item, alpha, entry)
+            elif kind == "text":
+                if item.get("label"):
+                    self._draw_label(ctx, item["x"] - ox, item["y"] - oy, item["label"], alpha,
+                                     item["colour"], align_center_y=True)
             else:
                 self._draw_box(ctx, item["x"] - ox, item["y"] - oy, item.get("w", 0), item.get("h", 0), item, alpha, pulse, entry)
         return False
@@ -295,6 +316,28 @@ class Overlay(Gtk.Window):
         ctx.stroke()
         if item.get("label"):
             self._draw_label(ctx, x, y - 30, item["label"], alpha, (red, green, blue))
+
+    def _draw_line(self, ctx, x1, y1, x2, y2, item, alpha, entry) -> None:
+        red, green, blue = item["colour"]
+        # Draw as if being sketched: the stroke grows from the start point to
+        # the end point rather than popping in all at once.
+        cur_x = x1 + (x2 - x1) * entry
+        cur_y = y1 + (y2 - y1) * entry
+
+        ctx.save()
+        ctx.set_source_rgba(red, green, blue, alpha * 0.9)
+        ctx.set_line_width(3.0)
+        ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+        ctx.move_to(x1, y1)
+        ctx.line_to(cur_x, cur_y)
+        ctx.stroke()
+        ctx.restore()
+
+        label = item.get("label") or ""
+        if label and entry > 0.6:
+            mid_x, mid_y = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+            self._draw_label(ctx, mid_x, mid_y, label, alpha, (red, green, blue),
+                              align_center_y=True)
 
     def _draw_label(self, ctx, x, y, text, alpha, colour, align_center_y=False) -> None:
         red, green, blue = colour
