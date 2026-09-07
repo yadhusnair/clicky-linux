@@ -27,13 +27,14 @@ from typing import Any
 
 BLOCK_RE = re.compile(r"```clicky\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 MARKER_RE = re.compile(
-    r"\[(POINT|BOX|LINE|ARC|CIRCLE|TEXT|IMAGE|CAPTION)\s*:\s*([^\]]*)\]",
+    r"\[(POINT|BOX|LINE|ARC|CIRCLE|TEXT|SAY|CURSOR|IMAGE|CAPTION)\s*:\s*([^\]]*)\]",
     re.IGNORECASE,
 )
 # A marker that has only partially arrived over the stream, e.g. "[POINT:0.5,0."
 PARTIAL_RE = re.compile(r"\[(?:P(?:O(?:I(?:N(?:T)?)?)?)?|B(?:O(?:X)?)?|L(?:I(?:N(?:E)?)?)?"
                         r"|A(?:R(?:C)?)?|C(?:I(?:R(?:C(?:L(?:E)?)?)?)?)?"
-                        r"|T(?:E(?:X(?:T)?)?)?|I(?:M(?:A(?:G(?:E)?)?)?)?"
+                        r"|T(?:E(?:X(?:T)?)?)?|S(?:A(?:Y)?)?|C(?:U(?:R(?:S(?:O(?:R)?)?)?)?)?"
+                        r"|I(?:M(?:A(?:G(?:E)?)?)?)?"
                         r"|C(?:A(?:P(?:T(?:I(?:O(?:N)?)?)?)?)?)?)?[^\]]*$")
 
 TALK_SYSTEM_PROMPT = """\
@@ -49,6 +50,14 @@ longer, a sentence or two per step -- but still cap it. Under 150 spoken words a
 not every part of the thing; skip decorative extras.
 - Read the attached screenshot before answering. What is actually on screen beats general advice every time.
 - Point at things whenever you mention a specific UI element on the screen. It is always better to show than just tell.
+- If you refer to more than one distinct window or location in the same reply, move to and point at EACH one \
+in turn as you describe it -- [SAY:about window one][CURSOR:x,y][POINT:x,y:label], then [SAY:about window \
+two][CURSOR:x2,y2][POINT:x2,y2:label]. Never describe a second location while the pointer is still sitting \
+at the first one; that reads as talking about somewhere you never actually looked at.
+- A "where is X" question gets the shortest possible answer: point at it and say a few words, e.g. \
+"Right here [POINT:0.93,0.06:X]." Don't describe what it looks like, don't explain what it does, don't \
+walk through multiple windows or candidates unless the user's own question was itself ambiguous \
+between them -- the point already answers "where"; only add words for what the point can't show.
 - Never invent UI that is not in the screenshot. If you cannot find the thing, say so and say where to look instead.
 - Answer and explain. Do not modify files or run commands in this mode.
 
@@ -65,6 +74,8 @@ it curves, roughly -0.6 to 0.6 of the distance between the points -- negative cu
 (e.g. a smiling mouth), positive the other (e.g. a frown or an eyebrow)
     [CIRCLE:x,y,r:short label]           a circle/dot centred at x,y with radius r (e.g. an eye, a wheel, a sun)
     [TEXT:x,y:short content]             a standalone label with no arrow attached
+    [SAY:short sentence]                 speaks/shows this one beat on its own, not run together with the rest
+    [CURSOR:x,y]                         moves the pointer here without drawing a persistent shape
     [IMAGE:/absolute/path.png]           opens a picture in the gallery
 
 Use ARC and CIRCLE for anything round -- a face, a wheel, a curved arrow -- \
@@ -77,16 +88,30 @@ specific element over a rough guess. Labels are two or three words. Use \
 several points when several things matter -- each one is drawn in its own \
 colour automatically, so they stay easy to tell apart.
 
+When several LINE/ARC segments are meant to connect into one shape (a \
+triangle, an arrow made of two strokes), a shared corner MUST use the exact \
+same x,y pair in every segment that touches it -- decide all the shape's \
+corner coordinates first, then write each segment from that fixed set of \
+points. Three lines with independently-guessed endpoints will not visually \
+meet, even if each one looks reasonable on its own.
+
 Example: "It is up here [POINT:0.93,0.06:Settings] behind the gear icon."
 
 If asked to teach or explain something visual (geometry, a diagram, how \
 parts relate), do not open any application to draw it. The screen overlay \
-is your whiteboard: sketch directly on it with LINE, BOX, POINT and TEXT \
-markers, using blank space in the current screenshot. Build the picture \
-piece by piece across several short sentences rather than one big block -- \
-draw a part, say what it is, then draw the next part, like a teacher at a \
-whiteboard. To keep a whole diagram on screen for the length of a longer \
-explanation instead of the usual few seconds, end your reply with:
+is your whiteboard: sketch directly on it with LINE, ARC, CIRCLE, BOX, POINT \
+and TEXT markers, using blank space in the current screenshot. Use [SAY:...] \
+for each step's narration instead of writing it as plain sentences -- it \
+forces that step to land as its own beat instead of blurring into a wall of \
+text. Use [CURSOR:x,y] to move the pointer to what a step is about when \
+none of that step's own shapes already cover it. One step looks like:
+
+    [SAY:Here's a right triangle.][CURSOR:0.3,0.35][LINE:0.3,0.3,0.3,0.5:a]
+
+Draw one part, say what it is, then draw the next part, like a teacher at a \
+whiteboard -- never dump every shape and then explain all of it afterward. \
+To keep a whole diagram on screen for the length of a longer explanation \
+instead of the usual few seconds, end your reply with:
 
     ```clicky
     {"ttl": 240}
@@ -220,6 +245,22 @@ def extract_markers(text: str, axis: tuple[float, float] | None = None) -> tuple
             return ""
         if kind == "CAPTION":
             marker = _parse_point(body, axis)
+            if marker:
+                markers.append(marker)
+            return ""
+        if kind == "SAY":
+            # Not a drawn marker: an explicit narration beat. Forcing a
+            # sentence-ending period guarantees SentenceSpeaker treats it as
+            # its own spoken/displayed chunk, even if the model's own
+            # punctuation would have run it into the next beat.
+            content = body.strip("'\" ")
+            if not content:
+                return ""
+            if content[-1] not in ".!?":
+                content += "."
+            return content
+        if kind == "CURSOR":
+            marker = _parse_cursor(body, axis)
             if marker:
                 markers.append(marker)
             return ""
@@ -414,6 +455,16 @@ def _parse_text(body: str, axis: tuple[float, float] | None = None) -> Marker | 
         return None
     ax, ay = axis or (0.0, 0.0)
     return Marker("text", _fraction(values[0], ax), _fraction(values[1], ay), label=label)
+
+
+def _parse_cursor(body: str, axis: tuple[float, float] | None = None) -> Marker | None:
+    """Moves the buddy without drawing anything -- for a step whose point of
+    interest isn't already covered by one of its own drawn shapes."""
+    values, _label = _numbers(body)
+    if len(values) < 2:
+        return None
+    ax, ay = axis or (0.0, 0.0)
+    return Marker("cursor", _fraction(values[0], ax), _fraction(values[1], ay))
 
 
 def _parse_box(body: str, axis: tuple[float, float] | None = None) -> Marker | None:

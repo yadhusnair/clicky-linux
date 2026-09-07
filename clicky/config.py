@@ -59,6 +59,7 @@ DEFAULTS: dict[str, Any] = {
         "agent": "super+alt+a",         # one-shot agent task
         "menu": "super+alt+m",          # open Clicky's menu at the pointer
         "dismiss": "super+alt+d",       # a bare Escape grab would steal it from every app
+        "clear_drawing": "super+alt+n", # erase whatever is drawn on screen
     },
     "capture": {
         "on_talk": True,                # attach a screenshot to every voice turn
@@ -123,7 +124,7 @@ DEFAULTS: dict[str, Any] = {
     "ui": {
         "companion_size": 30,           # ghost-arrow scale, in pixels
         "companion_offset": [16, 20],   # x, y the ghost arrow trails behind the real cursor
-        "accent": "#7c5cff",
+        "accent": "#3ba7ff",           # blue: the normal/talk-mode default (see overlay.py's 4-colour palette)
         "overlay_ttl_sec": 12,
         "chat_width": 460,
         "chat_height": 520,

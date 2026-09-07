@@ -29,12 +29,22 @@ FRAME_MS = 16          # 60fps while something is animating
 FLY_SECONDS = 0.42     # how long a marker takes to reach its target
 STAGGER_SECONDS = 0.16 # gap between consecutive markers landing
 
-DEFAULT_ACCENT = "#7c5cff"
+# The only four accent colours in the system, used interchangeably by
+# purpose rather than an arbitrary rotation: blue is the normal/talk-mode
+# default, red marks agent-mode work, green marks a teaching walkthrough,
+# and yellow marks any additional simultaneous cursor/marker beyond the
+# primary one.
+BLUE = "#3ba7ff"
+RED = "#ff5c5c"
+GREEN = "#2ecc71"
+YELLOW = "#f5c542"
 
-# Markers beyond the first in a batch rotate through these so that several
-# points/boxes/lines on screen at once stay easy to tell apart at a glance,
-# without the model having to think about colour at all.
-AUTO_PALETTE = ("#3ba7ff", "#2ecc71", "#f5a623", "#ff5c8a", "#22d3ee")
+DEFAULT_ACCENT = BLUE
+MODE_ACCENTS = {"agent": RED}
+
+# Markers beyond the first in a batch all use this, so several points/boxes/
+# lines on screen at once still read as distinct from the primary one.
+AUTO_PALETTE = (YELLOW,)
 
 
 def parse_rgb(hex_colour: str, fallback: tuple[float, float, float] = (0.49, 0.36, 1.0)):
@@ -166,37 +176,38 @@ class Overlay(Gtk.Window):
 
     # ----------------------------------------------------------------- public
 
-    def show_annotation(self, annotation, shot) -> None:
+    def show_annotation(self, annotation, shot, mode: str = "talk") -> None:
         """Draw everything one agent reply asked for."""
         self.show_items([marker.to_screen(shot) for marker in annotation.markers],
-                        ttl=annotation.ttl)
+                        ttl=annotation.ttl, default_accent=MODE_ACCENTS.get(mode))
 
-    def add_annotation(self, markers: list, shot, ttl: float = 12.0) -> None:
+    def add_annotation(self, markers: list, shot, ttl: float = 12.0, mode: str = "talk") -> None:
         """Add markers to what is already on screen, for streamed replies."""
-        self.add_items([marker.to_screen(shot) for marker in markers], ttl=ttl)
+        self.add_items([marker.to_screen(shot) for marker in markers], ttl=ttl,
+                       default_accent=MODE_ACCENTS.get(mode))
 
-    def show_items(self, items: list[dict], ttl: float = 12.0) -> None:
+    def show_items(self, items: list[dict], ttl: float = 12.0, default_accent: str | None = None) -> None:
         if not items:
             self.clear()
             return
         self._reposition()
-        self._items = [self._prepare(item, index) for index, item in enumerate(items)]
+        self._items = [self._prepare(item, index, default_accent) for index, item in enumerate(items)]
         self._ttl = max(1.0, float(ttl))
         self._started = time.monotonic()
         self._present()
 
-    def add_items(self, items: list[dict], ttl: float = 12.0) -> None:
+    def add_items(self, items: list[dict], ttl: float = 12.0, default_accent: str | None = None) -> None:
         if not items:
             return
         if not self._items:
-            self.show_items(items, ttl)
+            self.show_items(items, ttl, default_accent)
             return
         # Extend the lifetime so early markers do not vanish while it is still
         # talking about them.
         self._ttl = max(self._ttl, (time.monotonic() - self._started) + ttl)
         offset = len(self._items)
         for index, item in enumerate(items):
-            prepared = self._prepare(item, offset + index)
+            prepared = self._prepare(item, offset + index, default_accent)
             prepared["born"] = time.monotonic() - self._started
             self._items.append(prepared)
         self._present()
@@ -243,14 +254,14 @@ class Overlay(Gtk.Window):
 
     # ---------------------------------------------------------------- drawing
 
-    def _prepare(self, item: dict, index: int) -> dict:
+    def _prepare(self, item: dict, index: int, default_accent: str | None = None) -> dict:
         prepared = dict(item)
         prepared.setdefault("kind", "point")
         accent = item.get("accent") or ""
         if accent:
             prepared["colour"] = parse_rgb(accent, self.accent)
         elif index == 0:
-            prepared["colour"] = self.accent
+            prepared["colour"] = parse_rgb(default_accent, self.accent) if default_accent else self.accent
         else:
             prepared["colour"] = parse_rgb(AUTO_PALETTE[(index - 1) % len(AUTO_PALETTE)])
         prepared["born"] = index * STAGGER_SECONDS
@@ -285,15 +296,12 @@ class Overlay(Gtk.Window):
                 offset[1] += (0.0 - offset[1]) * 0.15
 
         if not self._items:
-
             self._tick_id = None
             self.hide()
             return False
-        if time.monotonic() - self._started > self._ttl:
-            self._items = []
-            self._tick_id = None
-            self.hide()
-            return False
+        # No auto-expiry: a drawing stays up until the user clears it
+        # themselves (menu, dismiss hotkey, or the clear-drawing hotkey),
+        # not on a timer.
         self.queue_draw()
         return True
 
@@ -314,6 +322,37 @@ class Overlay(Gtk.Window):
         ctx.stroke()
         ctx.restore()
 
+    def _point_label_pos(self, item: dict) -> tuple[float, float]:
+        """Where a POINT/TEXT/CURSOR marker's label should rest: clear of the
+        actual thing being pointed at (which has real on-screen size we don't
+        know exactly, so we keep a buffer around it) and clear of the screen
+        edges, instead of a fixed offset that a normal-sized label can easily
+        overlap the target with."""
+        dsx, dsy = item["x"], item["y"]
+        label = item.get("label") or ""
+        # Cheap width/height estimate -- the real Pango layout is measured
+        # later in _draw_label, but we need a number now to pick a side.
+        est_w = 11 * len(label) + 20
+        est_h = 30
+        clearance = 22  # how far from the target the label's own edge must stay
+
+        alloc = self.get_allocation()
+        aw = alloc.width or 1920
+        ah = alloc.height or 1080
+
+        if dsy - clearance - est_h > 10:
+            lpy = dsy - clearance - est_h / 2.0   # room above: rest there
+        elif dsy + clearance + est_h < ah - 10:
+            lpy = dsy + clearance + est_h / 2.0   # no room above: flip below
+        else:
+            lpy = max(10 + est_h / 2.0, min(dsy, ah - 10 - est_h / 2.0))
+
+        lpx = dsx
+        if lpx + est_w > aw - 10:
+            lpx = aw - 10 - est_w
+        lpx = max(10.0, lpx)
+        return lpx, lpy
+
     def _on_draw(self, _widget, ctx: cairo.Context) -> bool:
         ctx.set_operator(cairo.OPERATOR_SOURCE)
         ctx.set_source_rgba(0, 0, 0, 0)
@@ -329,12 +368,11 @@ class Overlay(Gtk.Window):
             if age < 0:
                 continue
 
-            # Calculate fade out at the end
-            left = self._ttl - (elapsed - item["born"])
-            alpha = max(0.0, min(1.0, left * 2.0))
-            if alpha == 0:
-                continue
-                
+            # No ttl-based fade-out: a drawing stays fully visible until the
+            # user clears it themselves, not on a timer.
+            alpha = 1.0
+
+
             kind = item.get("kind", "point")
             
             # Setup Timeline
@@ -358,8 +396,8 @@ class Overlay(Gtk.Window):
             else:
                 dsx, dsy = item["x"], item["y"]
                 dex, dey = dsx, dsy
-                lpx, lpy = dsx, dsy - 30
-                
+                lpx, lpy = self._point_label_pos(item)
+
             cursor_x, cursor_y = sx, sy
             draw_progress = 0.0
             label_progress = 0.0

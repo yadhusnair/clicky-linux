@@ -57,7 +57,7 @@ class ClickyApp:
         self.stt = SpeechToText(cfg)
         self.tts = TextToSpeech(cfg, lambda text: GLib.idle_add(self.buddy.set_speech, text))
 
-        self.overlay = Overlay(cfg.get("ui.accent", "#7c5cff"))
+        self.overlay = Overlay(cfg.get("ui.accent", "#3ba7ff"))
         self.gallery = Gallery(cfg)
         self.chat = ChatPanel(cfg, self._submit_typed, self.stop_current, self.reset_conversation)
         self.ask_dialog = build_ask_dialog(self._submit_typed)
@@ -126,6 +126,7 @@ class ClickyApp:
             ("ask", lambda: GLib.idle_add(self._open_chat), None),
             ("dismiss", lambda: GLib.idle_add(self._dismiss), None),
             ("menu", lambda: GLib.idle_add(self._trigger_menu), None),
+            ("clear_drawing", lambda: GLib.idle_add(self.overlay.clear), None),
         ]
         bound = []
         for name, press, release in plan:
@@ -410,7 +411,7 @@ class ClickyApp:
                 state["drew"] = True
                 active_shot = shot or self._last_shot
                 GLib.idle_add(self.overlay.add_annotation, chunk.markers,
-                              active_shot, chunk.ttl or 12.0)
+                              active_shot, chunk.ttl or 12.0, mode)
                 for marker in chunk.markers:
                     target = marker.to_screen(active_shot)
                     GLib.idle_add(self.buddy.move_to, target["x"], target["y"])
@@ -452,7 +453,7 @@ class ClickyApp:
             axis = (active_shot.width, active_shot.height) if active_shot else None
             prose, annotation = parse_reply(reply.text, axis)
             if annotation.markers and active_shot:
-                GLib.idle_add(self.overlay.show_annotation, annotation, active_shot)
+                GLib.idle_add(self.overlay.show_annotation, annotation, active_shot, mode)
                 streamed["drew"] = True
                 for marker in annotation.markers:
                     target = marker.to_screen(active_shot)

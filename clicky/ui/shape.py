@@ -86,6 +86,10 @@ def items_region(items: list[dict], origin: tuple[int, int],
         elif kind == "text":
             label = item.get("label") or ""
             add(x - 20, y - 40, 60 + 11 * len(label), 80)
+        elif kind == "cursor":
+            # Nothing persists here -- just the travelling ghost cursor passing
+            # through -- so a small reservation is enough, unlike a real shape.
+            add(x - 30, y - 30, 60, 60)
         else:
             add(x - 70, y - 90, item.get("w", 0) + 140, item.get("h", 0) + 180)
     return region
