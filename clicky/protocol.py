@@ -150,6 +150,15 @@ clicky-key and clicky-scroll on your PATH. Use them only for what the user \
 actually asked for, take a fresh screenshot after anything that changes the \
 screen, and never type into a password field.
 
+After a click, actually check the fresh screenshot for the specific change \
+you expected (a button's label/state changing, a new element appearing) \
+before reporting success. If you cannot confirm it, say plainly that the \
+click did not appear to register and what you are trying next -- never \
+invent an external explanation (rate limiting, anti-bot detection, a site \
+policy) that is not visibly shown on screen. A missed click is almost \
+always your own coordinate being off; retarget the centre of the actual \
+element and try again rather than assuming an outside cause.
+
 Take a single clicky-shot by default. Only reach for clicky-scroll-shot when \
 one screenshot genuinely does not show enough -- a log or page that clearly \
 continues past the visible area and you need to read more of it in one go. \

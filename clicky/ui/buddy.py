@@ -342,7 +342,7 @@ class Buddy(Gtk.Window):
         red, green, blue = STATE_COLOURS.get(self.state, STATE_COLOURS["idle"])
 
         breathe = 1.0
-        if self.state == "listening":
+        if self.state in ("listening", "agent_listening"):
             breathe = 1.0 + 0.10 * (0.5 + 0.5 * math.sin(elapsed * 7)) + self._level * 0.12
         elif self.state == "speaking":
             breathe = 1.0 + 0.05 * (0.5 + 0.5 * math.sin(elapsed * 5))
@@ -357,7 +357,7 @@ class Buddy(Gtk.Window):
 
 
         # Glowing vibrant cursor
-        if self.state == "agent":
+        if self.state in ("agent", "agent_listening"):
             red, green, blue = 1.0, 0.2, 0.2
         else:
             red, green, blue = 0.1, 0.5, 1.0
@@ -505,7 +505,7 @@ class Buddy(Gtk.Window):
 
         
         # Listening indicator inline next to the cursor
-        if self.state == "listening":
+        if self.state in ("listening", "agent_listening"):
             self._draw_listening_bars(ctx, elapsed, x, y)
 
         return False

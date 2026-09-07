@@ -59,8 +59,11 @@ class AgyBackend(Backend):
         model = backend.get(f"{mode}_model") or backend.get("model") or backend.get("agy_model")
         if model:
             argv += ["--model", model]
-        if backend.get("effort") in ("low", "medium", "high"):
-            argv += ["--effort", backend["effort"]]
+        # `backend.effort` is a Claude-only setting (see claude_backend.py) --
+        # agy's own model catalog already bakes an effort tier into the model
+        # id itself (gemini-3.8-flash-low/medium/high, etc.), so passing a
+        # separate --effort here conflicts with whatever the chosen model
+        # already implies as soon as the two disagree.
         # agy cannot prompt for permission in print mode, so an unapproved tool
         # call is auto-denied. Talk mode runs sandboxed; agent mode auto-approves
         # so it can actually do the work.

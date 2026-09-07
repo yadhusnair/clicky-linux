@@ -208,7 +208,11 @@ class ClickyApp:
             return
         self.tts.stop()                     # barge-in: talking over Clicky stops it
         if self.recorder.start():
-            self.set_state("listening")
+            # A distinct state from plain "listening" so the buddy stays red
+            # (agent-mode's colour) through the whole interaction instead of
+            # flashing blue while recording and only turning red once the
+            # turn actually starts.
+            self.set_state("agent_listening" if mode == "agent" else "listening")
         if mode == "agent":
             sound.play("launch", enabled=self.cfg.get("sounds.enabled", True))
         else:
@@ -483,6 +487,13 @@ class ClickyApp:
                 GLib.idle_add(self.overlay.add_annotation, chunk.markers,
                               active_shot, chunk.ttl or 12.0, mode)
                 for marker in chunk.markers:
+                    if marker.kind not in ("point", "cursor"):
+                        # Shape markers (box/line/arc/circle/poly) already get
+                        # their own fly-to-and-sketch animation from the
+                        # overlay's per-item ghost cursor -- the buddy's own
+                        # avatar should only travel for an explicit "look
+                        # here" gesture, not chase every shape's anchor too.
+                        continue
                     target = marker.to_screen(active_shot)
                     if speaker.enabled:
                         # Held back until speech actually reaches this point,
@@ -491,8 +502,9 @@ class ClickyApp:
                         self._queue_move(target["x"], target["y"])
                     else:
                         GLib.idle_add(self.buddy.move_to, target["x"], target["y"])
-                if not self.buddy.state == "speaking":
-                    self._apply_state(generation, "speaking")
+                target_state = "agent" if mode == "agent" else "speaking"
+                if self.buddy.state != target_state:
+                    self._apply_state(generation, target_state)
             if chunk.images:
                 GLib.idle_add(self.gallery.show_images, chunk.images)
             if chunk.ttl is not None:
@@ -532,6 +544,8 @@ class ClickyApp:
                 GLib.idle_add(self.overlay.show_annotation, annotation, active_shot, mode)
                 streamed["drew"] = True
                 for marker in annotation.markers:
+                    if marker.kind not in ("point", "cursor"):
+                        continue
                     target = marker.to_screen(active_shot)
                     GLib.idle_add(self.buddy.move_to, target["x"], target["y"])
             if annotation.images:
@@ -568,7 +582,7 @@ class ClickyApp:
             self.chat.append("", breakdown, "note")
 
         if streamed["spoke"]:
-            self._apply_state(generation, "speaking")
+            self._apply_state(generation, "agent" if mode == "agent" else "speaking")
             if self.tts.available() and self.cfg.get("voice.enabled", True):
                 self.tts.wait_until_quiet(timeout=180)
             else:
