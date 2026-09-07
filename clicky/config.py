@@ -57,7 +57,7 @@ DEFAULTS: dict[str, Any] = {
     "capture": {
         "on_talk": True,                # attach a screenshot to every voice turn
         "on_ask": True,
-        "scale_max_px": 1600,           # downscale longest edge before sending
+        "scale_max_px": 2000,           # downscale longest edge before sending
         "keep_screenshots": False,      # False = delete after the turn ends
         "monitor": "focused",           # focused | all | 0,1,2...
     },

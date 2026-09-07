@@ -27,11 +27,12 @@ from typing import Any
 
 BLOCK_RE = re.compile(r"```clicky\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 MARKER_RE = re.compile(
-    r"\[(POINT|BOX|LINE|TEXT|IMAGE|CAPTION)\s*:\s*([^\]]*)\]",
+    r"\[(POINT|BOX|LINE|ARC|CIRCLE|TEXT|IMAGE|CAPTION)\s*:\s*([^\]]*)\]",
     re.IGNORECASE,
 )
 # A marker that has only partially arrived over the stream, e.g. "[POINT:0.5,0."
 PARTIAL_RE = re.compile(r"\[(?:P(?:O(?:I(?:N(?:T)?)?)?)?|B(?:O(?:X)?)?|L(?:I(?:N(?:E)?)?)?"
+                        r"|A(?:R(?:C)?)?|C(?:I(?:R(?:C(?:L(?:E)?)?)?)?)?"
                         r"|T(?:E(?:X(?:T)?)?)?|I(?:M(?:A(?:G(?:E)?)?)?)?"
                         r"|C(?:A(?:P(?:T(?:I(?:O(?:N)?)?)?)?)?)?)?[^\]]*$")
 
@@ -51,16 +52,28 @@ longer, a sentence or two per step, since it is meant to be followed along with.
 
 When you refer to things on screen, put markers inline exactly where they belong in the sentence:
 
-    [POINT:x,y:short label]          an arrow with a caption
-    [BOX:x,y,w,h:short label]        a highlight rectangle; x,y is its TOP-LEFT corner, not its centre
-    [LINE:x1,y1,x2,y2:short label]   a straight stroke from one point to another
-    [TEXT:x,y:short content]         a standalone label with no arrow attached
-    [IMAGE:/absolute/path.png]       opens a picture in the gallery
+    [POINT:x,y:short label]              an arrow with a caption
+    [BOX:x,y,w,h:short label]            a highlight rectangle. x,y is its TOP-LEFT corner. w,h are its \
+WIDTH and HEIGHT (how big the box is) -- NOT a second x,y point, and always much smaller than 1. \
+Example: a button covering the middle 15% of the screen width and 6% of its height, starting a third \
+of the way down and across, is [BOX:0.33,0.33,0.15,0.06:label], never [BOX:0.33,0.33,0.48,0.39:label]
+    [LINE:x1,y1,x2,y2:short label]       a straight stroke from one point to another
+    [ARC:x1,y1,x2,y2,bulge:short label]  a CURVED stroke from one point to another; bulge is how far \
+it curves, roughly -0.6 to 0.6 of the distance between the points -- negative curves one way \
+(e.g. a smiling mouth), positive the other (e.g. a frown or an eyebrow)
+    [CIRCLE:x,y,r:short label]           a circle/dot centred at x,y with radius r (e.g. an eye, a wheel, a sun)
+    [TEXT:x,y:short content]             a standalone label with no arrow attached
+    [IMAGE:/absolute/path.png]           opens a picture in the gallery
 
-x, y, w and h are fractions of the screenshot, 0 to 1, with 0,0 at the top \
-left. Labels are two or three words. Use several points when several things \
-matter -- each one is drawn in its own colour automatically, so they stay \
-easy to tell apart.
+Use ARC and CIRCLE for anything round -- a face, a wheel, a curved arrow -- \
+LINE only makes straight edges. x, y, w, h and r are decimal fractions of the \
+screenshot BETWEEN 0 AND 1 (e.g. \
+0.42, 0.07), with 0,0 at the top left and 1,1 at the bottom right. Never use \
+a 0-1000 scale or any other normalised grid -- only 0 to 1. On a dense screen \
+with lots of small icons or text, look carefully and prefer the centre of the \
+specific element over a rough guess. Labels are two or three words. Use \
+several points when several things matter -- each one is drawn in its own \
+colour automatically, so they stay easy to tell apart.
 
 Example: "It is up here [POINT:0.93,0.06:Settings] behind the gear icon."
 
@@ -90,8 +103,14 @@ something, not to explain it. Use your tools and finish the job.
 - Stop and ask if the task is destructive, ambiguous, or reaches outside the \
 working directory.
 - Point at the screen to highlight relevant UI changes or where you worked, using inline markers:
-  [POINT:x,y:label], [BOX:x,y,w,h:label] (x,y is its TOP-LEFT corner),
-  [LINE:x1,y1,x2,y2:label] and [TEXT:x,y:content], coordinates as fractions 0 to 1.
+  [POINT:x,y:label], [BOX:x,y,w,h:label] (x,y is its TOP-LEFT corner, w,h its width and height,
+  not a second point -- always much smaller than 1),
+  [LINE:x1,y1,x2,y2:label] (straight), [ARC:x1,y1,x2,y2,bulge:label] (curved,
+  bulge roughly -0.6 to 0.6), [CIRCLE:x,y,r:label] and [TEXT:x,y:content].
+  Coordinates are decimal fractions strictly between 0 and 1 (never a 0-1000
+  or other normalised scale). On a dense screen, look carefully and target the
+  centre of the specific element rather than a rough guess. Put any explanatory label in
+  blank space, not on top of the content you are pointing at.
 
 If desktop control is available you also have clicky-click, clicky-type, \
 clicky-key and clicky-scroll on your PATH. Use them only for what the user \
@@ -111,13 +130,14 @@ mid-click or mid-type.
 class Marker:
     """One thing to draw over the desktop."""
 
-    kind: str = "point"          # point | box | line | text
+    kind: str = "point"          # point | box | line | arc | circle | text
     x: float = 0.0
     y: float = 0.0
-    w: float = 0.0
+    w: float = 0.0                # box width, or circle radius
     h: float = 0.0
-    x2: float = 0.0               # line only: end point
+    x2: float = 0.0               # line/arc only: end point
     y2: float = 0.0
+    bulge: float = 0.0            # arc only: how far it curves, as a fraction of chord length
     label: str = ""
     accent: str = ""             # optional per-marker colour, "#rrggbb"
 
@@ -129,8 +149,12 @@ class Marker:
         if self.kind == "box":
             item["w"] = max(1, int(self.w * shot.width))
             item["h"] = max(1, int(self.h * shot.height))
-        elif self.kind == "line":
+        elif self.kind == "circle":
+            item["w"] = max(1, int(self.w * (shot.width + shot.height) / 2))
+        elif self.kind in ("line", "arc"):
             item["x2"], item["y2"] = shot.to_screen(self.x2, self.y2)
+            if self.kind == "arc":
+                item["bulge"] = self.bulge
         return item
 
 
@@ -194,6 +218,10 @@ def extract_markers(text: str, axis: tuple[float, float] | None = None) -> tuple
             marker = _parse_point(body, axis)
         elif kind == "LINE":
             marker = _parse_line(body, axis)
+        elif kind == "ARC":
+            marker = _parse_arc(body, axis)
+        elif kind == "CIRCLE":
+            marker = _parse_circle(body, axis)
         elif kind == "TEXT":
             marker = _parse_text(body, axis)
         else:
@@ -351,6 +379,26 @@ def _parse_line(body: str, axis: tuple[float, float] | None = None) -> Marker | 
                   x2=_fraction(values[2], ax), y2=_fraction(values[3], ay), label=label)
 
 
+def _parse_arc(body: str, axis: tuple[float, float] | None = None) -> Marker | None:
+    values, label = _numbers(body)
+    if len(values) < 5:
+        return None
+    ax, ay = axis or (0.0, 0.0)
+    bulge = max(-1.0, min(1.0, values[4]))
+    return Marker("arc", _fraction(values[0], ax), _fraction(values[1], ay),
+                  x2=_fraction(values[2], ax), y2=_fraction(values[3], ay),
+                  bulge=bulge, label=label)
+
+
+def _parse_circle(body: str, axis: tuple[float, float] | None = None) -> Marker | None:
+    values, label = _numbers(body)
+    if len(values) < 3:
+        return None
+    ax, ay = axis or (0.0, 0.0)
+    return Marker("circle", _fraction(values[0], ax), _fraction(values[1], ay),
+                  w=_fraction(values[2], (ax + ay) / 2 if (ax or ay) else 0.0), label=label)
+
+
 def _parse_text(body: str, axis: tuple[float, float] | None = None) -> Marker | None:
     values, label = _numbers(body)
     if len(values) < 2 or not label:
@@ -365,9 +413,12 @@ def _parse_box(body: str, axis: tuple[float, float] | None = None) -> Marker | N
         return None
     ax, ay = axis or (0.0, 0.0)
     x, y = _fraction(values[0], ax), _fraction(values[1], ay)
+    # BOX is meant for a single UI element, never anywhere near half the
+    # screen -- cap it so a misread coordinate (e.g. a second corner point
+    # mistaken for a width/height) can't produce a huge, misplaced-looking box.
     return Marker("box", x, y,
-                  min(1.0 - x, max(0.0, _fraction(values[2], ax))),
-                  min(1.0 - y, max(0.0, _fraction(values[3], ay))),
+                  min(1.0 - x, 0.5, max(0.0, _fraction(values[2], ax))),
+                  min(1.0 - y, 0.5, max(0.0, _fraction(values[3], ay))),
                   label=label)
 
 

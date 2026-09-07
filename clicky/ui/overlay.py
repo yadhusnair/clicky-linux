@@ -176,6 +176,29 @@ class Overlay(Gtk.Window):
     def showing(self) -> bool:
         return bool(self._items)
 
+    def label_rects(self) -> list[tuple[float, float, float, float]]:
+        """Rough (x, y, w, h) bounding boxes, in absolute screen pixels, of
+        every label currently drawn -- so other widgets (the buddy's own
+        speech bubble) can steer clear of them instead of overlapping."""
+        rects = []
+        for item in self._items:
+            label = item.get("label") or ""
+            if not label:
+                continue
+            kind = item.get("kind", "point")
+            w, h = 11 * len(label) + 24, 34
+            if kind == "box":
+                x, y = item["x"], item["y"] - 30
+            elif kind in ("line", "arc"):
+                x2, y2 = item.get("x2", item["x"]), item.get("y2", item["y"])
+                x, y = (item["x"] + x2) / 2, (item["y"] + y2) / 2
+            elif kind == "circle":
+                x, y = item["x"], item["y"] - item.get("w", 0) - 22
+            else:  # point, text
+                x, y = item["x"], item["y"]
+            rects.append((x - 8, y - h / 2, w, h))
+        return rects
+
     # ---------------------------------------------------------------- drawing
 
     def _prepare(self, item: dict, index: int) -> dict:
@@ -246,6 +269,13 @@ class Overlay(Gtk.Window):
                 self._draw_line(ctx, item["x"] - ox, item["y"] - oy,
                                 item.get("x2", item["x"]) - ox, item.get("y2", item["y"]) - oy,
                                 item, alpha, entry)
+            elif kind == "arc":
+                self._draw_arc(ctx, item["x"] - ox, item["y"] - oy,
+                               item.get("x2", item["x"]) - ox, item.get("y2", item["y"]) - oy,
+                               item.get("bulge", 0.0), item, alpha, entry)
+            elif kind == "circle":
+                self._draw_circle(ctx, item["x"] - ox, item["y"] - oy, item.get("w", 0),
+                                  item, alpha, pulse, entry)
             elif kind == "text":
                 if item.get("label"):
                     self._draw_label(ctx, item["x"] - ox, item["y"] - oy, item["label"], alpha,
@@ -338,6 +368,50 @@ class Overlay(Gtk.Window):
             mid_x, mid_y = (x1 + x2) / 2.0, (y1 + y2) / 2.0
             self._draw_label(ctx, mid_x, mid_y, label, alpha, (red, green, blue),
                               align_center_y=True)
+
+    def _draw_arc(self, ctx, x1, y1, x2, y2, bulge, item, alpha, entry) -> None:
+        red, green, blue = item["colour"]
+        # A cubic bezier with both control points at the same offset point
+        # traces a single smooth curve rather than an S-shape.
+        dx, dy = x2 - x1, y2 - y1
+        length = math.hypot(dx, dy) or 1.0
+        perp_x, perp_y = -dy / length, dx / length
+        offset = bulge * length
+        mid_x = (x1 + x2) / 2.0 + perp_x * offset
+        mid_y = (y1 + y2) / 2.0 + perp_y * offset
+        reveal = min(1.0, entry * 1.4)
+
+        ctx.save()
+        ctx.set_source_rgba(red, green, blue, alpha * 0.9 * reveal)
+        ctx.set_line_width(3.0)
+        ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+        ctx.move_to(x1, y1)
+        ctx.curve_to(mid_x, mid_y, mid_x, mid_y, x2, y2)
+        ctx.stroke()
+        ctx.restore()
+
+        label = item.get("label") or ""
+        if label and entry > 0.6:
+            self._draw_label(ctx, mid_x, mid_y, label, alpha, (red, green, blue),
+                             align_center_y=True)
+
+    def _draw_circle(self, ctx, x, y, radius, item, alpha, pulse, entry) -> None:
+        red, green, blue = item["colour"]
+        radius = max(1.0, radius) * (0.85 + 0.15 * entry)
+
+        ctx.save()
+        ctx.set_source_rgba(red, green, blue, alpha * 0.12 * entry)
+        ctx.arc(x, y, radius, 0, math.tau)
+        ctx.fill()
+
+        ctx.set_source_rgba(red, green, blue, alpha * (0.85 + 0.15 * pulse))
+        ctx.set_line_width(3.0)
+        ctx.arc(x, y, radius, 0, math.tau)
+        ctx.stroke()
+        ctx.restore()
+
+        if item.get("label"):
+            self._draw_label(ctx, x, y - radius - 22, item["label"], alpha, (red, green, blue))
 
     def _draw_label(self, ctx, x, y, text, alpha, colour, align_center_y=False) -> None:
         red, green, blue = colour

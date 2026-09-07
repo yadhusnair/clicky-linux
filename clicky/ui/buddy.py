@@ -62,6 +62,8 @@ class Buddy(Gtk.Window):
         self._travel_to: tuple[float, float] | None = None
         self._travel_start = 0.0
         self._travel_duration = 0.6
+        self._bank = 0.0                 # degrees, subtle lean while travelling
+        self._obstacles = lambda: []     # callable -> [(x, y, w, h)] in absolute screen px to avoid
 
         self.set_app_paintable(True)
         self.set_decorated(False)
@@ -124,9 +126,15 @@ class Buddy(Gtk.Window):
         default_ms = self.cfg.get("ui.companion_travel_ms", 600)
         self._travel_duration = max(0.05, float(duration if duration is not None else default_ms) / 1000.0)
 
+    def set_obstacle_source(self, fn) -> None:
+        """fn() must return [(x, y, w, h)] rects, in absolute screen pixels,
+        that the speech bubble should not be drawn on top of."""
+        self._obstacles = fn
+
     def resume_following(self) -> None:
         self._following = True
         self._travel_to = None
+        self._bank = 0.0
         if hasattr(self, '_travel_queue'):
             self._travel_queue.clear()
 
@@ -171,7 +179,13 @@ class Buddy(Gtk.Window):
             fx, fy = self._travel_from
             tx, ty = self._travel_to
             self._pos = (fx + (tx - fx) * eased, fy + (ty - fy) * eased)
-            
+
+            # Subtle bank into the turn: leans a few degrees toward the travel
+            # direction, peaking mid-flight, settling flat by the time it lands.
+            dx = tx - fx
+            bank_peak = math.sin(math.pi * t) * 14.0
+            self._bank = bank_peak * (1.0 if dx >= 0 else -1.0)
+
             # Wait 1.2 seconds at the destination before moving to the next queued item
             if elapsed >= self._travel_duration + 1.2:
                 if getattr(self, '_travel_queue', []):
@@ -273,7 +287,7 @@ class Buddy(Gtk.Window):
         red, green, blue = 0.1, 0.5, 1.0
         
         # Red equilateral triangle cursor pointing top-left
-        ctx.rotate(math.radians(-45))
+        ctx.rotate(math.radians(-45 + self._bank))
         
         def path_triangle(scale_factor=1.0):
             ctx.new_path()
@@ -315,27 +329,52 @@ class Buddy(Gtk.Window):
             bubble_w = w + pad_x * 2
             bubble_h = h + pad_y * 2
             
-            bx = x + 30
-            by = y - h / 2 - pad_y
-            
             # Keep the bubble on the current monitor
             screen = self.get_screen()
             ox, oy = self._origin
             mon_id = screen.get_monitor_at_point(int(ox + x), int(oy + y))
             geom = screen.get_monitor_geometry(mon_id)
-            
+
             mon_x = geom.x - ox
             mon_y = geom.y - oy
             mon_w = geom.width
             mon_h = geom.height
-            
-            # If it clips the right edge, flip it to the left of the cursor
-            if bx + bubble_w > mon_x + mon_w:
-                bx = x - 30 - bubble_w
-                
-            # Clamp strongly to all edges just in case
-            bx = max(mon_x + 10, min(bx, mon_x + mon_w - bubble_w - 10))
-            by = max(mon_y + 10, min(by, mon_y + mon_h - bubble_h - 10))
+
+            # A generous bottom margin: browser chrome, taskbars and chat
+            # compose boxes almost always live along the bottom edge, and a
+            # 10px clamp still lands the bubble right on top of them.
+            bottom_margin = 100
+
+            def clamp(cx, cy):
+                cx = max(mon_x + 10, min(cx, mon_x + mon_w - bubble_w - 10))
+                cy = max(mon_y + 10, min(cy, mon_y + mon_h - bubble_h - bottom_margin))
+                return cx, cy
+
+            try:
+                obstacles = [(ox2 - ox, oy2 - oy, ow2, oh2)
+                            for ox2, oy2, ow2, oh2 in (self._obstacles() or [])]
+            except Exception:
+                obstacles = []
+
+            def overlaps(cx, cy) -> bool:
+                return any(cx < rx + rw and cx + bubble_w > rx
+                          and cy < ry + rh and cy + bubble_h > ry
+                          for rx, ry, rw, rh in obstacles)
+
+            # Right of the cursor first (the usual spot), then left, above,
+            # below -- first one clear of every drawn label wins.
+            candidates = [
+                (x + 30, y - h / 2 - pad_y),
+                (x - 30 - bubble_w, y - h / 2 - pad_y),
+                (x - bubble_w / 2, y - 50 - bubble_h),
+                (x - bubble_w / 2, y + 50),
+            ]
+            bx, by = clamp(*candidates[0])
+            for cand_x, cand_y in candidates:
+                ccx, ccy = clamp(cand_x, cand_y)
+                if not overlaps(ccx, ccy):
+                    bx, by = ccx, ccy
+                    break
             # Draw blue bubble background
             ctx.set_source_rgba(red, green, blue, 1.0)
             
@@ -383,21 +422,27 @@ class Buddy(Gtk.Window):
             by2 = cy
             
             if i == active_idx:
-                ctx.set_source_rgba(1.0, 0.72, 0.22, 1.0)
+                ctx.set_source_rgba(1.0, 0.2, 0.2, 1.0) # Active red
             else:
-                ctx.set_source_rgba(1.0, 1.0, 1.0, 0.3)
-            ctx.rectangle(bx2, by2, box_size, box_size)
+                ctx.set_source_rgba(1.0, 0.2, 0.2, 0.3) # Dim red
+            
+            # Draw as diamonds
+            ctx.move_to(bx2 + box_size/2, by2)
+            ctx.line_to(bx2 + box_size, by2 + box_size/2)
+            ctx.line_to(bx2 + box_size/2, by2 + box_size)
+            ctx.line_to(bx2, by2 + box_size/2)
+            ctx.close_path()
             ctx.fill()
             
         ctx.restore()
 
     def _draw_listening_bars(self, ctx, elapsed: float, anchor_x: float, anchor_y: float) -> None:
         """Voice Memos-style animated vertical bars shown while listening."""
-        num_bars = 9
-        bar_w = 3.0
+        num_bars = 5  # macOS uses exactly 5 bars
+        bar_w = 4.0
         bar_gap = 3.0
-        max_h = 22.0
-        min_h = 3.0
+        max_h = 16.0
+        min_h = 4.0
         total_w = num_bars * (bar_w + bar_gap) - bar_gap
 
         ctx.save()
@@ -406,15 +451,7 @@ class Buddy(Gtk.Window):
         bx = anchor_x + 18.0
         by_center = anchor_y + 8.0
 
-        # "Listening" label above the bars
-        layout = PangoCairo.create_layout(ctx)
-        layout.set_text("Listening", -1)
-        font_desc = Pango.FontDescription("sans-serif 9")
-        layout.set_font_description(font_desc)
-        lw, lh = layout.get_pixel_size()
-        ctx.set_source_rgba(1, 1, 1, 0.85)
-        ctx.move_to(bx + total_w / 2.0 - lw / 2.0, by_center - max_h / 2.0 - lh - 2)
-        PangoCairo.show_layout(ctx, layout)
+        # "Listening" label above the bars is NOT in the macOS version, removing it.
 
         # Animated bars — each with its own phase for organic feel
         active_level = 0.2 + 0.8 * self._level
@@ -423,8 +460,16 @@ class Buddy(Gtk.Window):
             wave = math.sin(phase) * 0.6 + math.sin(phase * 1.7 + 1.0) * 0.4
             h = min_h + (max_h - min_h) * abs(wave) * active_level
             bx_i = bx + i * (bar_w + bar_gap)
-            ctx.set_source_rgba(1, 1, 1, 0.92)
-            ctx.rectangle(bx_i, by_center - h / 2.0, bar_w, h)
+            ctx.set_source_rgba(1.0, 0.2, 0.2, 0.9) # Solid red matching macOS
+            
+            # Draw rounded rectangles for the bars
+            radius = bar_w / 2.0
+            ctx.new_sub_path()
+            ctx.arc(bx_i + radius, by_center - h/2.0 + radius, radius, math.pi, 1.5 * math.pi)
+            ctx.arc(bx_i + bar_w - radius, by_center - h/2.0 + radius, radius, 1.5 * math.pi, 0)
+            ctx.arc(bx_i + bar_w - radius, by_center + h/2.0 - radius, radius, 0, 0.5 * math.pi)
+            ctx.arc(bx_i + radius, by_center + h/2.0 - radius, radius, 0.5 * math.pi, math.pi)
+            ctx.close_path()
             ctx.fill()
 
         ctx.restore()

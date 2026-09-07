@@ -69,6 +69,20 @@ def items_region(items: list[dict], origin: tuple[int, int],
             label = item.get("label") or ""
             if label:
                 add((x + x2) / 2 - 20, (y + y2) / 2 - 40, 60 + 11 * len(label), 80)
+        elif kind == "arc":
+            x2 = item.get("x2", item["x"]) - ox
+            y2 = item.get("y2", item["y"]) - oy
+            bulge = abs(item.get("bulge", 0.0))
+            chord = math.hypot(x2 - x, y2 - y)
+            pad = 40 + int(bulge * chord)
+            left, top = min(x, x2), min(y, y2)
+            add(left - pad, top - pad, abs(x2 - x) + 2 * pad, abs(y2 - y) + 2 * pad)
+            label = item.get("label") or ""
+            if label:
+                add((x + x2) / 2 - 20, (y + y2) / 2 - 40, 60 + 11 * len(label), 80)
+        elif kind == "circle":
+            r = item.get("w", 0)
+            add(x - r - 20, y - r - 50, 2 * r + 40, 2 * r + 70)
         elif kind == "text":
             label = item.get("label") or ""
             add(x - 20, y - 40, 60 + 11 * len(label), 80)

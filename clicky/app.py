@@ -62,6 +62,7 @@ class ClickyApp:
         self.chat = ChatPanel(cfg, self._submit_typed, self.stop_current, self.reset_conversation)
         self.ask_dialog = build_ask_dialog(self._submit_typed)
         self.buddy = Buddy(cfg)
+        self.buddy.set_obstacle_source(self.overlay.label_rects)
         self.agents = AgentManager(self)
         self.agent_tray = AgentTray(self.agents)
 
@@ -71,6 +72,7 @@ class ClickyApp:
         self._worker = threading.Thread(target=self._work, daemon=True, name="clicky-worker")
         self._last_shot: screen_mod.Shot | None = None
         self._busy = False
+        self._generation = 0
         self._notes: list[str] = []
         self._menu: Gtk.Window | None = None  # built lazily, reused after that
 
@@ -136,6 +138,13 @@ class ClickyApp:
     def set_state(self, state: str) -> None:
         GLib.idle_add(self.buddy.set_state, state)
         self.bridge.publish("state", state=state)
+
+    def _apply_state(self, generation: int, state: str) -> None:
+        """Like set_state, but a no-op if this turn was interrupted since it
+        started -- otherwise a slow-to-unwind old turn can stomp the state a
+        newer one already set, leaving the buddy showing a stale state."""
+        if generation == self._generation:
+            self.set_state(state)
 
     def control_allowed(self, mode: str = "agent") -> bool:
         if not self.cfg.get("control.enabled", True):
@@ -231,6 +240,7 @@ class ClickyApp:
         self.ask_async(text, capture=bool(self.cfg.get("capture.on_ask", True)), mode=mode)
 
     def stop_current(self) -> None:
+        self._generation += 1
         self.tts.stop()
         self.backend.interrupt()
         self.overlay.clear()
@@ -286,10 +296,11 @@ class ClickyApp:
                 self._busy = False
 
     def _run_job(self, job: dict) -> None:
+        generation = self._generation
         self._busy = True
         mode = job.get("mode", "talk")
 
-        text = self._job_text(job)
+        text = self._job_text(job, generation)
         if text is None:
             return
         if job["kind"] == "voice":
@@ -302,7 +313,7 @@ class ClickyApp:
             self.bridge.publish("heard", text=text, mode=mode)
 
         capture = self._should_capture(job)
-        self.set_state("agent" if mode == "agent" else "thinking")
+        self._apply_state(generation, "agent" if mode == "agent" else "thinking")
         print(f"clicky: [{mode}] {text[:120]}", flush=True)
 
         shot = None
@@ -321,21 +332,21 @@ class ClickyApp:
                               if screen_mod.is_wayland() else ""))
 
         self.chat.set_status("thinking…")
-        reply, streamed = self._converse(text, images, mode, shot)
+        reply, streamed = self._converse(text, images, mode, shot, generation)
 
         if shot and not self.cfg.get("capture.keep_screenshots", False):
             screen_mod.cleanup(shot.path)
 
         if not reply.ok:
             self._note(reply.error or "the agent did not answer")
-            self._flash_error()
+            self._flash_error(generation)
             return
 
-        self._finish_turn(reply, streamed, shot, mode)
+        self._finish_turn(reply, streamed, shot, mode, generation)
 
     # ------------------------------------------------------------- turn helpers
 
-    def _job_text(self, job: dict) -> str | None:
+    def _job_text(self, job: dict, generation: int) -> str | None:
         if job["kind"] != "voice":
             if job.get("source") == "bridge":
                 self.chat.append("bridge", job["text"], "you")
@@ -346,7 +357,7 @@ class ClickyApp:
         Path(job["wav"]).unlink(missing_ok=True)
         if not transcript.ok or not transcript.text:
             self._note(f"did not catch that ({transcript.error or 'no speech'})")
-            self.set_state("idle")
+            self._apply_state(generation, "idle")
             return None
         return transcript.text
 
@@ -355,7 +366,7 @@ class ClickyApp:
             return bool(self.cfg.get("capture.on_talk", True))
         return bool(job.get("capture", True))
 
-    def _converse(self, text: str, images: list[str], mode: str, shot):
+    def _converse(self, text: str, images: list[str], mode: str, shot, generation: int):
         """Run one turn, drawing and speaking as the answer arrives."""
         active_shot = shot or self._last_shot
         axis = (active_shot.width, active_shot.height) if active_shot else None
@@ -383,7 +394,7 @@ class ClickyApp:
                     target = marker.to_screen(active_shot)
                     GLib.idle_add(self.buddy.move_to, target["x"], target["y"])
                 if not self.buddy.state == "speaking":
-                    self.set_state("speaking")
+                    self._apply_state(generation, "speaking")
             if chunk.images:
                 GLib.idle_add(self.gallery.show_images, chunk.images)
             if chunk.ttl is not None:
@@ -412,7 +423,7 @@ class ClickyApp:
         state["spoke"] = state["spoke"] or speaker.spoke_anything
         return reply, state
 
-    def _finish_turn(self, reply, streamed: dict, shot, mode: str) -> None:
+    def _finish_turn(self, reply, streamed: dict, shot, mode: str, generation: int) -> None:
         prose = streamed["prose"].strip()
         if not prose:
             active_shot = shot or self._last_shot
@@ -437,7 +448,7 @@ class ClickyApp:
         print(f"clicky: reply {len(reply.text)} chars, drew={streamed['drew']}", flush=True)
 
         if streamed["spoke"]:
-            self.set_state("speaking")
+            self._apply_state(generation, "speaking")
             if self.tts.available() and self.cfg.get("voice.enabled", True):
                 self.tts.wait_until_quiet(timeout=180)
             else:
@@ -453,13 +464,15 @@ class ClickyApp:
                        enabled=self.cfg.get("sounds.enabled", True))
         # Done showing whatever it pointed at -- go back to trailing the mouse.
         GLib.idle_add(self.buddy.resume_following)
-        self.set_state("idle")
+        self._apply_state(generation, "idle")
 
-    def _flash_error(self) -> None:
-        self.set_state("error")
+    def _flash_error(self, generation: int | None = None) -> None:
+        if generation is None:
+            generation = self._generation
+        self._apply_state(generation, "error")
         sound.play("error", enabled=self.cfg.get("sounds.enabled", True))
         time.sleep(1.2)
-        self.set_state("idle")
+        self._apply_state(generation, "idle")
 
     def _note(self, text: str) -> None:
         # Also goes to the terminal: the chat panel is usually hidden, and a
